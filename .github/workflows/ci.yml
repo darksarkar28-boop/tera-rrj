@@ -1,0 +1,235 @@
+# Modified for pujahalder34675-creator/pdfocr standalone CI.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
+
+# A new push to a pull request cancels that PR's older run of this workflow. Pushes to
+# main and merge-queue runs get a group of their own (run_id), so they never queue
+# behind or cancel each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libtesseract-dev libleptonica-dev
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref_type != 'tag'
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cache/pdfium-rs
+            target
+          key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
+      # tesseract-rs's build script compiles leptonica + tesseract from C/C++ source outside
+      # target/, so the cargo cache never covered it. Shared with build-and-test (ubuntu-latest)
+      # and e2e-output.yml: same image, same build.
+      - name: Read tesseract-rs version
+        id: tesseract-rs
+        shell: bash
+        run: |
+          v=$(grep -A1 '^name = "tesseract-rs"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          test -n "$v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Cache tesseract-rs build
+        if: github.ref_type != 'tag'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: ~/.tesseract-rs
+          key: tesseract-rs-ubuntu-latest-host-${{ steps.tesseract-rs.outputs.version }}
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo clippy --workspace --all-targets --exclude pdfocr-python --exclude pdfocr-napi
+
+  build-and-test:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        os: [ubuntu-latest, macos-latest, macos-26-intel, windows-latest, windows-11-arm]
+        include:
+          # Compile for Apple Silicon on Intel for PRs and branch CI. Run the
+          # native ARM suite only for tagged builds and manually dispatched runs.
+          - os: macos-latest
+            runner: ${{ (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') && 'macos-15' || 'macos-15-intel' }}
+            cross-compile: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' }}
+    name: build-and-test (${{ matrix.os }})
+    runs-on: ${{ matrix.runner || matrix.os }}
+    timeout-minutes: ${{ startsWith(matrix.os, 'macos-') && 45 || 60 }}
+    # Share one macOS slot between the two core checks, leaving two slots
+    # each for the Node and Python matrices on this commit.
+    concurrency:
+      group: pdfocr-core-${{ github.run_id }}-${{ startsWith(matrix.os, 'macos-') && 'macos' || matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libtesseract-dev libleptonica-dev libreoffice-writer
+
+      - name: Install system dependencies (macOS)
+        if: runner.os == 'macOS' && !matrix.cross-compile
+        run: brew install tesseract leptonica
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref_type != 'tag'
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cache/pdfium-rs
+            ~/Library/Caches/pdfium-rs
+            ${{ runner.os == 'Windows' && format('{0}\pdfium-rs', env.LOCALAPPDATA) || '' }}
+            target
+          key: ${{ matrix.runner || matrix.os }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
+
+      # tesseract-rs's build script compiles leptonica + tesseract from C/C++ source and keeps
+      # the result outside target/, so the cargo cache above never covers it and every job
+      # recompiled it (3-9 min on macos-26-intel, even on a cargo cache hit). Keyed on the
+      # tesseract-rs version alone, so ordinary Cargo.lock changes still hit.
+      - name: Read tesseract-rs version
+        id: tesseract-rs
+        shell: bash
+        run: |
+          v=$(grep -A1 '^name = "tesseract-rs"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          test -n "$v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Cache tesseract-rs build
+        if: github.ref_type != 'tag'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+          path: |
+            ~/Library/Application Support/tesseract-rs
+            ~/.tesseract-rs
+            ~/AppData/Roaming/tesseract-rs
+          key: tesseract-rs-${{ matrix.runner || matrix.os }}-${{ matrix.cross-compile && 'aarch64-apple-darwin' || 'host' }}-${{ steps.tesseract-rs.outputs.version }}
+
+      - name: Force Ninja generator (Windows)
+        if: runner.os == 'Windows'
+        run: echo "CMAKE_GENERATOR=Ninja" >> $GITHUB_ENV
+        shell: bash
+
+      - name: Cross-build and inspect Apple Silicon binaries
+        if: matrix.cross-compile
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo build --locked --target aarch64-apple-darwin --workspace --all-targets \
+            --exclude pdfocr-python --exclude pdfocr-napi
+          lipo target/aarch64-apple-darwin/debug/pdfocr -verify_arch arm64
+          lipo target/aarch64-apple-darwin/debug/deps/libpdfium.dylib -verify_arch arm64
+
+      - name: Build workspace
+        if: ${{ !matrix.cross-compile }}
+        run: cargo build --workspace --all-targets --exclude pdfocr-python --exclude pdfocr-napi
+      - name: Test workspace
+        if: ${{ !matrix.cross-compile }}
+        # LibreOffice can paginate the DOC fixture differently across releases.
+        # The Office smoke test below checks the same fixture's content.
+        run: >-
+          cargo test --workspace --exclude pdfocr-python --exclude pdfocr-napi --
+          --skip test_parse_bytes_office_integration
+          --skip test_parse_office_doc_integration
+          --skip test_batch_session_owns_converted_source_for_its_lifetime
+        env:
+          SKIP_INTEGRATION_TESTS: ${{ runner.os != 'Linux' && 'yes' || '' }}
+
+      - name: Office conversion smoke test
+        if: runner.os == 'Linux'
+        run: |
+          ./target/debug/pdfocr parse integration_tests_data/sample3.doc --no-ocr --format json -q -o office-output.json
+          jq -e '
+            .total_pages >= 2
+            and any(.pages[]; (.text | test("Sample[[:space:]]+Document")) and (.text_items | length > 0))
+          ' office-output.json
+
+      - name: CLI smoke test
+        if: runner.os != 'Windows' && !matrix.cross-compile
+        run: |
+          ./target/debug/pdfocr --version
+          ./target/debug/pdfocr parse demo/docs/apple-10k-2024.pdf --no-ocr --max-pages 1 -q -o cli-output.txt
+          grep -qF "Apple Inc." cli-output.txt
+
+      - name: OCR smoke test (runtime tessdata download)
+        if: ${{ !matrix.cross-compile }}
+        shell: bash
+        run: |
+          # Move away the tessdata that tesseract-rs/build.rs downloaded during
+          # `cargo build`, so the parse exercises the runtime first-use
+          # download path (the code path that npm/pip prebuilt users hit).
+          # The directory also holds the cached leptonica/tesseract build, so it
+          # is moved aside (not deleted) and put back below for the cache save.
+          dirs=("$HOME/Library/Application Support/tesseract-rs" "$HOME/.tesseract-rs")
+          if [ -n "${APPDATA:-}" ]; then dirs+=("$APPDATA/tesseract-rs"); fi
+          for d in "${dirs[@]}"; do
+            if [ -d "$d" ]; then mv "$d" "$d.ci-saved"; fi
+          done
+
+          PDFOCR_BIN=./target/debug/pdfocr
+          [ -f "$PDFOCR_BIN.exe" ] && PDFOCR_BIN="$PDFOCR_BIN.exe"
+          "$PDFOCR_BIN" parse demo/docs/long_tiny_text.pdf --max-pages 1 -q -o ocr-out.txt
+
+          # If OCR ran, page 1 has substantial text beyond just the
+          # "--- Page 1 ---" header (~16 bytes). A tessdata-load failure
+          # surfaces as systemic OCR failure and an empty/tiny output.
+          size=$(wc -c < ocr-out.txt)
+          echo "OCR output size: $size bytes"
+          test "$size" -gt 200
+
+          for d in "${dirs[@]}"; do
+            if [ -d "$d.ci-saved" ]; then rm -rf "$d"; mv "$d.ci-saved" "$d"; fi
+          done
+
+  # Test that docker builds
+  build-docker-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the base Docker image
+        run: docker build .
+      - name: Build the full Docker image
+        run: docker build . -f full.Dockerfile

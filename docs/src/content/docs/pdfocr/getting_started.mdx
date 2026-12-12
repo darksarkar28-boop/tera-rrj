@@ -1,0 +1,98 @@
+---
+title: Getting Started
+description: Install PdfOcr and parse your first document in under a minute.
+sidebar:
+  order: 1
+---
+
+PdfOcr is available for Node.js, Python, and as a standalone Rust binary. 
+
+All versions (except WASM) ship the same CLI and core library capabilities.
+
+## Installation
+
+<Tabs>
+<TabItem label="Node.js / TypeScript" value="node">
+
+
+```bash
+npm i -g pdfocr
+```
+</TabItem>
+<TabItem label="Python" value="python">
+
+```bash
+pip install pdfocr
+```
+</TabItem>
+<TabItem label="Rust" value="rust">
+
+```bash
+cargo install pdfocr
+```
+
+</TabItem>
+<TabItem label="Browser (WASM)" value="wasm">
+
+```bash
+npm i pdfocr-wasm
+```
+
+Since the WASM package is designed for browser usage, it does not include the `pdfocr` CLI command. Instead, you can use the exported functions directly from JavaScript to parse documents in the browser environment.
+
+For full browser usage and limitations, see the [WASM package guide](/pdfocr/guides/browser-usage/).
+</TabItem>
+</Tabs>
+
+## Quick start
+
+Once installed, parse from the command line:
+
+```bash
+# Parse a PDF and print text to stdout
+pdfocr parse document.pdf
+
+# Save output to a file
+pdfocr parse document.pdf -o output.txt
+
+# Get structured JSON with bounding boxes
+pdfocr parse document.pdf --format json -o output.json
+
+# Render to Markdown (headings, tables, lists, images, links)
+pdfocr parse document.pdf --format markdown -o output.md
+
+# Parse only specific pages
+pdfocr parse document.pdf --target-pages "1-5,10,15-20"
+
+# Improve your parsing with OCRia-nano
+pdfocr models pull ocria-nano
+pdfocr parse document.pdf
+```
+
+### Batch parsing
+
+Parse an entire directory of documents at once:
+
+```bash
+pdfocr batch-parse ./pdfs ./outputs
+```
+
+### Screenshots
+
+Generate page images from a PDF for LLM agents or visual workflows:
+
+```bash
+pdfocr screenshot document.pdf -o ./screenshots
+```
+
+## Next steps
+
+- [Markdown output](/pdfocr/guides/markdown/): Render documents to clean, structured Markdown.
+- [Extraction options](/pdfocr/guides/extraction/): Opt in to embedded images, vector graphics, annotations, form fields, and structure trees.
+- [Library usage](/pdfocr/guides/library-usage/): Use PdfOcr programmatically from TypeScript or Python.
+- [OCR configuration](/pdfocr/guides/ocr/): Configure OCRia-nano, Tesseract, use an external OCR server, or bring your own.
+- [Multi-format support](/pdfocr/guides/multi-format/): Parse DOCX, XLSX, PPTX, images, and more.
+- [Document complexity](/pdfocr/guides/complexity/): Check whether a document needs OCR / heavy processing before parsing, and route accordingly.
+- [Browser usage (WASM)](/pdfocr/guides/browser-usage/): Run PdfOcr entirely in the browser.
+- [Agent skill](/pdfocr/guides/agent-skill/): Add PdfOcr as a skill for coding agents.
+- [CLI reference](/pdfocr/cli-reference/): Complete command and option reference.

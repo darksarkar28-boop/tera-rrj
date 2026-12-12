@@ -1,0 +1,62 @@
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "pdfocr"
+version = "2.21.3"
+description = "Python bindings for PdfOcr - fast, lightweight PDF and document parsing"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+authors = [
+    { name = "Logan Markewich", email = "logan@runllama.ai" },
+]
+keywords = ["pdf", "parsing", "ocr", "document", "text-extraction"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Topic :: Text Processing",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/pujahalder34675-creator/pdfocr"
+Documentation = "https://github.com/pujahalder34675-creator/pdfocr#readme"
+Repository = "https://github.com/pujahalder34675-creator/pdfocr"
+
+[project.scripts]
+pdfocr = "pdfocr.cli:main"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "pytest-asyncio>=0.21",
+    "mypy>=1.0",
+]
+
+[tool.maturin]
+manifest-path = "../../crates/pdfocr-python/Cargo.toml"
+python-source = "."
+module-name = "pdfocr._pdfocr"
+# Bundle libpdfium alongside the extension module
+include = [
+    { path = "pdfocr/libpdfium.dylib", format = "wheel" },
+    { path = "pdfocr/libpdfium.so", format = "wheel" },
+    { path = "pdfocr/pdfium.dll", format = "wheel" },
+]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_return_any = true
+warn_unused_ignores = true

@@ -1,0 +1,290 @@
+# pdfocr-wasm
+
+Browser/WebAssembly build of [pdfocr](https://github.com/pujahalder34675-creator/pdfocr) — a fast, lightweight PDF parser with spatial text extraction.
+
+This package runs entirely in the browser. No server, no cloud calls.
+
+## Build from source
+
+From the repository root, install the Rust `wasm32-unknown-unknown` target and
+`wasm-pack`, then run `cd packages/wasm && npm run build`. The web package is
+written to `packages/wasm/pkg`. The demo serves this locally built package from
+`wasm-demo-site/pkg`, populated by the Pages build, so it uses the same exports
+as the source revision instead of a separately published CDN version.
+
+For browser validation, install Playwright in the repository root and its
+Chromium runtime, then run `npm run test:demo` in `packages/wasm`. Set
+`PLAYWRIGHT_CHROMIUM_EXECUTABLE` to use an existing Chromium installation.
+
+After building, `npm run test:targets` regenerates web, Node.js and bundler glue
+from the compiled Rust WASM, patches each target, and parses a real PDF with
+spatial text items. It also checks repeatable postprocessing, distribution file coverage, and offline
+installation/import of the packed npm package. The command uses
+a matching `wasm-bindgen` on PATH or in wasm-pack's cache; `WASM_BINDGEN` can
+select it explicitly. Bundler validation uses Node's experimental WASM module
+loader to exercise the same static import graph used by bundlers.
+
+`npm run build:nodejs` provides CommonJS glue; `npm run build:bundler` provides
+static WASM imports. Both include the same WASI compatibility shims as the web
+build. Select the target appropriate to your application's loader.
+
+## Install
+
+The renamed registry package is an intended release name. This change does not
+publish it; use the source build until maintainers publish the renamed package.
+
+```sh
+npm install pdfocr-wasm
+```
+
+## Quick start
+
+```ts
+import init, { PdfOcr } from "pdfocr-wasm";
+
+// Load the wasm module (point at the file shipped with the package).
+await init();
+
+const parser = new PdfOcr({
+  ocrEnabled: false, // OCR requires a JS-side engine (see below)
+  outputFormat: "json",
+});
+
+// `data` is a Uint8Array (e.g. from fetch / File / drag-drop).
+const bytes = new Uint8Array(await file.arrayBuffer());
+const result = await parser.parse(bytes);
+
+console.log(result.text);          // full document text
+console.log(result.pages[0]);      // per-page items with bboxes
+```
+
+### Images
+
+`parse`, `isComplex` and `openBatchSession` also take image bytes: PNG, JPEG,
+TIFF, WebP, BMP, GIF and SVG. An image is read as a one-page document, its
+page sized from the image's DPI metadata (150 dpi when it has none). The format
+is detected from the bytes, so no file name or MIME type is needed. An image has
+no text layer, so its text comes from OCR (`ocrEnabled: true` with an
+`ocrEngine`, or [ocria-nano](#built-in-ocr-ocria-nano)).
+
+```ts
+const png = new Uint8Array(await (await fetch("/scan.png")).arrayBuffer());
+const result = await parser.parse(png);
+```
+
+## Document complexity
+
+Before committing to a full parse, check whether a document needs OCR or heavier
+processing. `isComplex` is a cheap, text-layer-only pass that returns one entry per page
+with a `needsOcr` verdict and the signals behind it — useful for routing documents or
+deciding whether the JS-side OCR engine is worth wiring up.
+
+```ts
+const parser = new PdfOcr({ ocrEnabled: false });
+const bytes = new Uint8Array(await file.arrayBuffer());
+const pages = await parser.isComplex(bytes);
+
+if (pages.some((p) => p.needsOcr)) {
+  // This document would benefit from OCR — see "OCR in the browser" below
+  for (const page of pages.filter((p) => p.needsOcr)) {
+    console.log(`Page ${page.pageNumber}: ${page.reasons.join(", ")}`);
+  }
+}
+```
+
+`reasons` is one of `"scanned"`, `"no-text"`, `"sparse-text"`, `"embedded-images"`,
+`"garbled"`, `"vector-text"`, or `"annotation-text"`.
+
+## Config options
+
+All optional, camelCase:
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `ocrLanguage` | `string` | `"eng"` | Language code passed to the OCR engine |
+| `ocrEnabled` | `boolean` | `false` | Run OCR on text-sparse pages |
+| `maxPages` | `number` | `1000` | Stop after this many pages |
+| `targetPages` | `string` | — | e.g. `"1-5,10,15-20"` |
+| `extractScreenshots` | `boolean` | `false` | Return parsed pages as PNG bytes on `result.screenshots` |
+| `dpi` | `number` | `150` | Render DPI for OCR / screenshots |
+| `outputFormat` | `"json" \| "text" \| "markdown"` | `"json"` | Output format; `"markdown"` returns rendered Markdown on `result.text` |
+| `imageMode` | `"off" \| "placeholder" \| "embed"` | `"placeholder"` | How raster images are surfaced in markdown output |
+| `extractLinks` | `boolean` | `true` | Render hyperlink annotations as `[text](url)` in markdown output |
+| `extractVectorGraphics` | `boolean` | `false` | Include page-scoped shapes and merged horizontal/vertical lines |
+| `extractAnnotations` | `boolean` | `false` | Include page annotations and their metadata/geometry in structured output |
+| `extractStructureTree` | `boolean` | `false` | Include the tagged-PDF logical structure tree |
+| `preserveVerySmallText` | `boolean` | `false` | Keep tiny text that's normally filtered |
+| `password` | `string` | — | Password for protected PDFs |
+| `quiet` | `boolean` | `false` | Suppress progress logging |
+| `numWorkers` | `number` | `1` | Maximum concurrent OCR calls |
+| `ocrEngine` | `object` | — | JS-side OCR engine (see below) |
+| `onOcrPage` | `(page: ParsedPage) => void` | — | Early OCR text and boxes during `parse()` |
+
+## OCR in the browser
+
+The native HTTP-OCR and Tesseract backends are not available in the browser.
+To use OCR, set `ocrEnabled: true` and supply an `ocrEngine` object with a
+`recognize` method. Supplying `ocrEngine` alone does not enable OCR.
+
+```ts
+const parser = new PdfOcr({
+  ocrEnabled: true,
+  ocrLanguage: "eng",
+  // Use more than 1 only if the engine supports concurrent jobs.
+  numWorkers: 2,
+  ocrEngine: {
+    /**
+     * @param imageData PNG-encoded image bytes
+     * @param width  rendered page width  in pixels
+     * @param height rendered page height in pixels
+     * @param language e.g. "eng"
+     * @returns array of { text, bbox: [x1,y1,x2,y2], confidence }
+     */
+    async recognize(imageData, width, height, language) {
+      // e.g. call a worker that wraps tesseract.js, or a remote OCR service
+      return [
+        { text: "Hello", bbox: [10, 20, 80, 40], confidence: 0.98 },
+      ];
+    },
+  },
+});
+```
+
+PdfOcr keeps at most `numWorkers` calls to `recognize` active. When one call
+finishes, PdfOcr prepares and starts the next page without waiting for the
+other calls. An OCR engine can send the calls to a Web Worker pool or to
+concurrent HTTP requests. Results stay assigned to their source pages when
+jobs finish out of order. Active calls can keep up to `numWorkers` rendered
+page rasters in memory, so use a small value for high-DPI documents.
+
+A failed `recognize` call only affects its own page. For recognition failures,
+`ocrFailureFatal: true` (the default) rejects parsing only when every OCR call
+failed and at least one failed page had little native text. Other parsing or
+callback errors can also reject parsing. If parsing fails, OCR calls that have
+already started can continue.
+
+### Built-in OCR: ocria-nano
+
+ocria-nano, PdfOcr's own OCR models, also runs inside the WASM build: the
+same detector, script router and recognizers as the native CLI, executed in
+WebAssembly (no server, no ONNX Runtime). Optionally it also runs LayoutNet,
+PdfOcr's learned table and layout model. The models are downloaded on first
+use; load them once and share the handle.
+
+```ts
+import init, { PdfOcr, OcriaNano } from "pdfocr-wasm";
+await init();
+
+// Downloads this release's model files from Hugging Face and checks their sha256.
+const ocria = await OcriaNano.fromUrl();
+
+const parser = PdfOcr.withOcriaNano({ ocrEnabled: true, outputFormat: "markdown" }, ocria);
+const result = await parser.parse(pdfBytes);
+```
+
+`fromUrl` options:
+
+| Option | Default | |
+| --- | --- | --- |
+| `baseUrl` | this release on Hugging Face | where the files are (`<baseUrl>/<file>`), e.g. your own CDN |
+| `scripts` | all | recognizers to download: `"latin"` (always), `"cjk"`, `"rtl"`, `"world"`; lines routed to a missing one are read by the Latin model |
+| `layout` | `true` | download LayoutNet (learned tables / layout) |
+| `verify` | `true` | check each file's size and sha256 against the release |
+
+```ts
+// smallest setup: Latin OCR only, from your own host (1.5 MB of models)
+const ocria = await OcriaNano.fromUrl({ baseUrl: "https://cdn.example.com/ocria-nano", scripts: ["latin"], layout: false });
+```
+
+To cache or bundle the files yourself, pass their bytes to `OcriaNano.load`
+instead: `OcriaNano.load({ det, detMeta, router, recLatin: { onnx, charset },
+recCjk, recRtl, recWorld, tablenet })`, each a `Uint8Array` of the file of that
+name in the model repository (`det.onnx`, `det.meta.json`, `router.onnx`,
+`rec_latin.onnx` + `rec_latin.charset.json`, ..., `tablenet.bin`).
+
+| Files | Size |
+| --- | --- |
+| Detector + router + Latin recognizer (`det`, `router`, `rec_latin`) | 1.5 MB |
+| All four recognizers (+ `rec_cjk`, `rec_rtl`, `rec_world`) | 13 MB |
+| LayoutNet (`tablenet.bin`) | 17 MB |
+
+Notes:
+
+- The ocria-nano models are licensed separately from PdfOcr (see the
+  `LICENSE` in the model repository); using them is opt-in.
+- Output matches the native CLI on clean pages. On very noisy scans a few
+  characters can differ: the Latin recognizer is int8-quantized, and WASM
+  evaluates it with slightly different rounding than ONNX Runtime does natively.
+- OCR runs on one thread: about 1-4 s per scanned page on a laptop, versus
+  0.3-0.6 s natively with all cores. Pages with a text layer are not OCR'd.
+- The build uses WebAssembly SIMD, available in all current browsers, Node 16.4+,
+  Deno and Cloudflare Workers.
+
+### Receive OCR pages before parsing ends
+
+With `onOcrPage`, PdfOcr merges each completed OCR result into its page on
+the caller thread. Set it to receive that page's text and boxes before parsing
+finishes:
+
+```typescript
+import type { ParsedPage } from "pdfocr-wasm";
+
+const previews = new Map<number, ParsedPage>();
+const parser = new PdfOcr({
+  ocrEnabled: true,
+  ocrEngine,
+  numWorkers: 4,
+  onOcrPage(page) {
+    previews.set(page.pageNum, page);
+    // Schedule a UI update here. Keep this callback short and synchronous.
+  },
+});
+const result = await parser.parse(pdfBytes);
+// Replace the previews with the final pages, which include document layout.
+previews.clear();
+for (const page of result.pages) previews.set(page.pageNum, page);
+```
+
+The callback runs once for each successful OCR page, including an empty OCR
+result. It does not run for failed OCR jobs or pages that do not need OCR.
+Calls can arrive out of order. Use the source `pageNum`, not the callback order.
+Early delivery also works with `numWorkers: 1`.
+
+The page contains merged, filtered text and boxes. It has no `blocks` or
+`complexity`, and its `markdown` is empty. Document-wide layout still runs at
+the end. Treat these pages as previews and use the final result for complete
+output. Changes to a JS preview do not change the final Rust result.
+The parser reuses each preview's internal text layout for the final result.
+Previews are not memory-bounded streaming; the parser still retains the whole
+document for final assembly.
+
+Callbacks run synchronously on the caller thread. Their return values are
+ignored; PdfOcr does not await them. A synchronous exception rejects
+`parse()`. A rejected Promise returned by an async callback does not reject
+`parse()`; handle that rejection in the application.
+A later parse error can also invalidate earlier previews. The caller must
+handle rejection and manage its own OCR worker pool. The callback applies to
+`parse()` only, not to `ParseSession.nextBatch()`.
+
+Without a callback, PdfOcr retains the existing final merge path and does
+not create or serialize preview pages. With a callback, successful pages merge
+as they finish, while the failure check still considers all OCR calls together.
+One failed page does not reject an otherwise successful OCR run.
+Handle parse rejection without depending on an exact error string.
+
+## Building from source
+
+Requires Rust + [`wasm-pack`](https://rustwasm.github.io/wasm-pack/):
+
+```sh
+# from packages/wasm
+npm run build           # web target (default)
+npm run build:bundler   # for webpack/rollup/vite
+npm run build:nodejs    # for node.js
+```
+
+Output goes to `pkg/`.
+
+## License
+
+Apache-2.0

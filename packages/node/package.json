@@ -1,0 +1,86 @@
+{
+  "name": "pdfocr",
+  "version": "2.21.3",
+  "description": "Fast, lightweight PDF and document parsing with spatial text extraction",
+  "type": "module",
+  "main": "./dist/lib.cjs",
+  "module": "./dist/lib.js",
+  "types": "./dist/lib.d.ts",
+  "sideEffects": false,
+  "bin": {
+    "pdfocr": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/lib.d.ts",
+        "default": "./dist/lib.js"
+      },
+      "require": {
+        "types": "./dist/lib.d.cts",
+        "default": "./dist/lib.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "napi": {
+    "name": "pdfocr",
+    "triples": {
+      "defaults": true,
+      "additional": [
+        "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-pc-windows-msvc",
+        "x86_64-unknown-linux-musl"
+      ]
+    }
+  },
+  "files": [
+    "dist",
+    "*.node",
+    "*.dylib",
+    "*.so",
+    "*.so.*",
+    "*.dll",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build:rs": "napi build --cargo-cwd ../../crates/pdfocr-napi --platform --release --js false --dts native.d.ts .",
+    "build:pdfium": "bash scripts/copy-pdfium.sh .",
+    "build:ts": "node scripts/clean-dist.mjs && tsc --noEmit && tsup",
+    "build": "npm run build:rs && npm run build:pdfium && npm run build:ts",
+    "test": "npm run build:ts && node --test",
+    "prepublishOnly": "npm run build",
+    "prepare:platform-dependencies": "node scripts/prepare-platform-dependencies.mjs"
+  },
+  "dependencies": {
+    "commander": "^12.0.0"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^2.18.4",
+    "@types/node": "^22.0.0",
+    "tsup": "^8.5.0",
+    "typescript": "~5.9.2"
+  },
+  "engines": {
+    "node": ">=18.17.0"
+  },
+  "keywords": [
+    "pdf",
+    "parser",
+    "ocr",
+    "text-extraction",
+    "pdf-to-text",
+    "document-parsing"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pujahalder34675-creator/pdfocr.git"
+  },
+  "author": "LlamaIndex",
+  "license": "Apache-2.0",
+  "overrides": {
+    "esbuild": "^0.28.2"
+  }
+}

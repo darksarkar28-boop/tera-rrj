@@ -1,0 +1,31 @@
+# Modified for pujahalder34675-creator/pdfocr standalone CI.
+name: zizmor
+
+# Static analysis of GitHub Actions workflows (https://docs.zizmor.sh).
+# Report findings as job annotations and fail the check when there are findings.
+
+on:
+  push:
+    branches: [main]
+    paths: [".github/**"]
+  pull_request:
+    paths: [".github/**"]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  zizmor:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        # The standalone repository may not have SARIF uploads enabled.
+        with:
+          advanced-security: false
+          annotations: true
+          version: 1.32.0

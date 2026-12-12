@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdfocr-eval"
+version = "0.1.0"
+description = "Utilities for generating and evaluating datasets for PDF parsing performance."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic>=0.104.1",
+    "pillow>=12.2.0",
+    "pymupdf>=1.27.2",
+    "pymupdf4llm>=1.27.2",
+    "pypdf>=6.13.3",
+    "pdftotext>=3.0.0",
+    "markitdown[all]>=0.1.5",
+    "opendataloader-pdf>=2.4.1",
+    "rapidfuzz>=3.14.5",
+    "pdfocr>=2.0.0",
+]
+
+[project.scripts]
+pdfocr-evaluate = "pdfocr_eval.evaluation:main"
+pdfocr-process = "pdfocr_eval.processing:main"
+pdfocr-benchmark = "pdfocr_eval.benchmark:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.uv.sources]
+pdfocr = { path = "../packages/python", editable = true }

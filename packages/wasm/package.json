@@ -1,0 +1,50 @@
+{
+  "name": "pdfocr-wasm",
+  "version": "2.21.3",
+  "description": "Fast, lightweight PDF parsing with spatial text extraction \u2014 WebAssembly build for browsers",
+  "type": "module",
+  "main": "./pkg/pdfocr_wasm.js",
+  "types": "./pkg/pdfocr_wasm.d.ts",
+  "exports": {
+    ".": {
+      "types": "./pkg/pdfocr_wasm.d.ts",
+      "import": "./pkg/pdfocr_wasm.js"
+    },
+    "./pdfocr_wasm_bg.wasm": "./pkg/pdfocr_wasm_bg.wasm",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "pkg",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "wasm-pack build ../../crates/pdfocr-wasm --release --target web --out-dir ../../packages/wasm/pkg --out-name pdfocr_wasm && node scripts/patch-wasi-imports.js",
+    "build:bundler": "wasm-pack build ../../crates/pdfocr-wasm --release --target bundler --out-dir ../../packages/wasm/pkg --out-name pdfocr_wasm && node scripts/patch-wasi-imports.js",
+    "build:nodejs": "wasm-pack build ../../crates/pdfocr-wasm --release --target nodejs --out-dir ../../packages/wasm/pkg --out-name pdfocr_wasm && node scripts/patch-wasi-imports.js",
+    "clean": "rm -rf pkg",
+    "prepublishOnly": "npm run build",
+    "test:demo": "node scripts/test-demo.mjs",
+    "test:targets": "node scripts/test-targets.mjs"
+  },
+  "keywords": [
+    "pdf",
+    "parser",
+    "ocr",
+    "text-extraction",
+    "pdf-to-text",
+    "wasm",
+    "webassembly",
+    "browser",
+    "document-parsing"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pujahalder34675-creator/pdfocr.git"
+  },
+  "author": "LlamaIndex",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

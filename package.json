@@ -1,0 +1,8 @@
+{
+  "name": "pdfocr-compat-tests",
+  "private": true,
+  "devDependencies": {
+    "miniflare": "4.20260730.0",
+    "playwright": "1.65.1"
+  }
+}

@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>pdfocr - Browser PDF Parser</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --black: #000000;
+      --off-white: #F5F5F5;
+      --light-grey: #E7E7E7;
+      --dark-grey: #737373;
+      --vibrant-blue: #37D7FA;
+      --mid-purple: #4B72FE;
+      --vibrant-pink: #FF8DF2;
+      --vibrant-orange: #FF8705;
+      --light-blue: #96E7F9;
+      --light-purple: #92AEFF;
+      --font-sans: system-ui, -apple-system, sans-serif;
+      --font-mono: 'IBM Plex Mono', monospace;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--off-white);
+      color: var(--black);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Header */
+    header {
+      background: var(--black);
+      padding: 1rem 2rem;
+      display: flex;
+      align-items: center;
+      gap: 1.5rem;
+    }
+
+    header svg { height: 32px; width: auto; }
+
+    header .divider {
+      width: 1px;
+      height: 24px;
+      background: #444;
+    }
+
+    header h1 {
+      color: white;
+      font-family: var(--font-mono);
+      font-size: 1rem;
+      font-weight: 500;
+      letter-spacing: 0.02em;
+    }
+
+    header .badge {
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      background: linear-gradient(135deg, var(--vibrant-blue), var(--mid-purple));
+      color: white;
+      padding: 0.15rem 0.5rem;
+      border-radius: 4px;
+      font-weight: 500;
+    }
+
+    /* Main */
+    main {
+      flex: 1;
+      max-width: 960px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 2.5rem 1.5rem;
+    }
+
+    .hero {
+      text-align: center;
+      margin-bottom: 2.5rem;
+    }
+
+    .hero h2 {
+      font-size: 1.75rem;
+      font-weight: 600;
+      margin-bottom: 0.5rem;
+    }
+
+    .hero p {
+      color: var(--dark-grey);
+      font-size: 1rem;
+      max-width: 540px;
+      margin: 0 auto;
+    }
+
+    /* Drop zone */
+    .drop-zone {
+      border: 2px dashed var(--light-grey);
+      border-radius: 12px;
+      padding: 3rem 2rem;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color 0.2s, background 0.2s;
+      background: white;
+      position: relative;
+    }
+
+    .drop-zone:hover,
+    .drop-zone.dragover {
+      border-color: var(--mid-purple);
+      background: #f0f0ff;
+    }
+
+    .drop-zone-icon {
+      font-size: 2.5rem;
+      margin-bottom: 0.75rem;
+      display: block;
+    }
+
+    .drop-zone-text {
+      font-size: 1rem;
+      color: var(--dark-grey);
+    }
+
+    .drop-zone-text strong {
+      color: var(--mid-purple);
+    }
+
+    .drop-zone input[type="file"] {
+      position: absolute;
+      inset: 0;
+      opacity: 0;
+      cursor: pointer;
+    }
+
+    /* Status */
+    #status {
+      text-align: center;
+      margin: 1.25rem 0;
+      font-family: var(--font-mono);
+      font-size: 0.85rem;
+      color: var(--dark-grey);
+      min-height: 1.25rem;
+    }
+
+    #status.loading { color: var(--mid-purple); }
+    #status.success { color: #16a34a; }
+    #status.error { color: #dc2626; }
+
+    /* Controls */
+    .controls {
+      display: flex;
+      gap: 0.75rem;
+      align-items: center;
+      margin-bottom: 1rem;
+      flex-wrap: wrap;
+    }
+
+    .controls label {
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      color: var(--dark-grey);
+    }
+
+    .controls select {
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      padding: 0.35rem 0.5rem;
+      border: 1px solid var(--light-grey);
+      border-radius: 6px;
+      background: white;
+    }
+
+    .controls .spacer { flex: 1; }
+
+    .controls button {
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      padding: 0.35rem 0.75rem;
+      border: 1px solid var(--light-grey);
+      border-radius: 6px;
+      background: white;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+
+    .controls button:hover { background: var(--off-white); }
+
+    /* Output */
+    .output-container {
+      display: none;
+    }
+
+    .output-container.visible { display: block; }
+
+    #output {
+      background: var(--black);
+      color: #e0e0e0;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      line-height: 1.5;
+      padding: 1.25rem;
+      border-radius: 10px;
+      overflow: auto;
+      max-height: 500px;
+      white-space: pre;
+      word-break: normal;
+    }
+
+    #output.wrap {
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    /* Stats bar */
+    .stats {
+      display: flex;
+      gap: 1.5rem;
+      margin-top: 1rem;
+      flex-wrap: wrap;
+    }
+
+    .stat {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      color: var(--dark-grey);
+    }
+
+    .stat strong {
+      color: var(--black);
+    }
+
+    /* Code snippet */
+    .code-section {
+      margin-top: 3rem;
+    }
+
+    .code-section h3 {
+      font-size: 1.1rem;
+      font-weight: 600;
+      margin-bottom: 0.75rem;
+    }
+
+    .code-block {
+      background: var(--black);
+      color: #e0e0e0;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      line-height: 1.6;
+      padding: 1.25rem;
+      border-radius: 10px;
+      overflow-x: auto;
+    }
+
+    .code-block .kw { color: var(--vibrant-pink); }
+    .code-block .str { color: var(--vibrant-blue); }
+    .code-block .cmt { color: #666; }
+    .code-block .fn { color: var(--vibrant-orange); }
+    .code-block .const { color: var(--light-purple); }
+
+    /* Install bar */
+    .install-bar {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      background: var(--black);
+      border-radius: 8px;
+      padding: 0.6rem 1rem;
+      margin-bottom: 2rem;
+      max-width: 420px;
+      margin-left: auto;
+      margin-right: auto;
+    }
+
+    .install-bar code {
+      font-family: var(--font-mono);
+      font-size: 0.85rem;
+      color: #e0e0e0;
+      flex: 1;
+    }
+
+    .install-bar .prompt { color: var(--vibrant-blue); }
+
+    .install-bar button {
+      background: none;
+      border: none;
+      color: var(--dark-grey);
+      cursor: pointer;
+      font-size: 0.9rem;
+      padding: 0.2rem;
+      transition: color 0.15s;
+    }
+
+    .install-bar button:hover { color: white; }
+
+    /* Footer */
+    footer {
+      text-align: center;
+      padding: 1.5rem;
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      color: var(--dark-grey);
+      border-top: 1px solid var(--light-grey);
+    }
+
+    footer a {
+      color: var(--mid-purple);
+      text-decoration: none;
+    }
+
+    footer a:hover { text-decoration: underline; }
+
+    /* Gradient accent line under header */
+    .accent-line {
+      height: 3px;
+      background: linear-gradient(90deg, var(--vibrant-blue), var(--mid-purple), var(--vibrant-pink), var(--vibrant-orange));
+    }
+
+    @media (max-width: 600px) {
+      main { padding: 1.5rem 1rem; }
+      .hero h2 { font-size: 1.4rem; }
+      .drop-zone { padding: 2rem 1rem; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="pdfocr">
+      <rect width="64" height="64" rx="12" fill="#4B72FE"/>
+      <path d="M19 12h18l10 10v30H19V12Z" stroke="white" stroke-width="3" stroke-linejoin="round"/>
+      <path d="M37 12v12h10M25 33h16M25 40h16M25 47h10" stroke="white" stroke-width="3"/>
+    </svg>
+    <div class="divider"></div>
+    <h1>pdfocr</h1>
+    <span class="badge">WASM</span>
+  </header>
+  <div class="accent-line"></div>
+
+  <main>
+    <div class="hero">
+      <h2>PDF Parsing in the Browser</h2>
+      <p>Fast, lightweight document parsing powered by WebAssembly. No server required &mdash; everything runs locally in your browser.</p>
+    </div>
+
+    <div class="install-bar">
+      <code><span class="prompt">$</span> npm install <strong>pdfocr-wasm</strong></code>
+      <button onclick="navigator.clipboard.writeText('npm install pdfocr-wasm')" title="Copy">&#x2398;</button>
+    </div>
+
+    <div class="drop-zone" id="drop-zone">
+      <input type="file" id="pdf-input" accept=".pdf" />
+      <span class="drop-zone-icon">&#128196;</span>
+      <div class="drop-zone-text">
+        Drop a PDF here or <strong>click to browse</strong>
+      </div>
+    </div>
+
+    <div id="status"></div>
+
+    <div class="output-container" id="output-container">
+      <div class="controls">
+        <label for="format-select">Output:</label>
+        <select id="format-select">
+          <option value="markdown">Markdown</option>
+          <option value="text">Plain Text</option>
+          <option value="json">JSON (with bounding boxes)</option>
+        </select>
+        <div class="spacer"></div>
+        <button id="wrap-btn">Wrap: Off</button>
+        <button id="copy-btn">Copy</button>
+      </div>
+      <pre id="output"></pre>
+      <div class="stats" id="stats"></div>
+    </div>
+
+    <div class="code-section">
+      <h3>Usage</h3>
+      <pre class="code-block"><span class="kw">import</span> <span class="const">init</span>, { <span class="const">PdfOcr</span> } <span class="kw">from</span> <span class="str">"pdfocr-wasm"</span>;
+
+<span class="cmt">// Initialize the WASM module</span>
+<span class="kw">await</span> <span class="fn">init</span>();
+
+<span class="cmt">// Create a parser instance (markdown output)</span>
+<span class="kw">const</span> <span class="const">parser</span> = <span class="kw">new</span> <span class="fn">PdfOcr</span>({ <span class="const">outputFormat</span>: <span class="str">"markdown"</span> });
+
+<span class="cmt">// Parse PDF bytes (Uint8Array from File, fetch, etc.)</span>
+<span class="kw">const</span> <span class="const">bytes</span> = <span class="kw">new</span> <span class="fn">Uint8Array</span>(<span class="kw">await</span> file.<span class="fn">arrayBuffer</span>());
+<span class="kw">const</span> <span class="const">result</span> = <span class="kw">await</span> parser.<span class="fn">parse</span>(<span class="const">bytes</span>);
+
+console.<span class="fn">log</span>(<span class="const">result</span>.text);           <span class="cmt">// rendered markdown</span>
+console.<span class="fn">log</span>(<span class="const">result</span>.pages[<span class="const">0</span>].textItems); <span class="cmt">// items with bounding boxes</span></pre>
+    </div>
+  </main>
+
+  <footer>
+    <a href="https://github.com/pujahalder34675-creator/pdfocr">GitHub</a>
+    &nbsp;&middot;&nbsp;
+    <a href="https://www.npmjs.com/package/pdfocr-wasm">npm</a>
+    &nbsp;&middot;&nbsp;
+    Based on work by <a href="https://www.llamaindex.ai">LlamaIndex</a>
+  </footer>
+
+  <script type="module">
+    const status = document.getElementById("status");
+    const output = document.getElementById("output");
+    const outputContainer = document.getElementById("output-container");
+    const statsEl = document.getElementById("stats");
+    const dropZone = document.getElementById("drop-zone");
+    const fileInput = document.getElementById("pdf-input");
+    const formatSelect = document.getElementById("format-select");
+    const copyBtn = document.getElementById("copy-btn");
+    const wrapBtn = document.getElementById("wrap-btn");
+
+    let currentFile = null;     // raw bytes of the loaded PDF
+    let currentName = "";
+    const resultCache = {};     // keyed by output format: "markdown" | "text" | "json"
+
+    function setStatus(msg, type) {
+      status.textContent = msg;
+      status.className = type || "";
+    }
+
+    // --- Load the locally built WASM package ---
+    setStatus("Loading WASM module...", "loading");
+
+    let PdfOcr;
+    try {
+      const mod = await import(
+        "./pkg/pdfocr_wasm.js"
+      );
+      await mod.default(
+        { module_or_path: new URL("./pkg/pdfocr_wasm_bg.wasm", import.meta.url) }
+      );
+      PdfOcr = mod.PdfOcr;
+      setStatus("Ready. Drop a PDF to parse.", "success");
+    } catch (err) {
+      setStatus("Failed to load WASM module: " + err.message, "error");
+      console.error(err);
+    }
+
+    // --- Drag and drop ---
+    dropZone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dropZone.classList.add("dragover");
+    });
+
+    dropZone.addEventListener("dragleave", () => {
+      dropZone.classList.remove("dragover");
+    });
+
+    dropZone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropZone.classList.remove("dragover");
+      const file = e.dataTransfer.files[0];
+      if (file && file.type === "application/pdf") {
+        parseFile(file);
+      } else {
+        setStatus("Please drop a PDF file.", "error");
+      }
+    });
+
+    fileInput.addEventListener("change", (e) => {
+      const file = e.target.files[0];
+      if (file) parseFile(file);
+    });
+
+    // --- Load a file (store bytes, then render the selected format) ---
+    async function parseFile(file) {
+      if (!PdfOcr) {
+        setStatus("WASM module not loaded yet.", "error");
+        return;
+      }
+      currentFile = new Uint8Array(await file.arrayBuffer());
+      currentName = file.name;
+      for (const k in resultCache) delete resultCache[k];
+      outputContainer.classList.remove("visible");
+      await renderOutput();
+    }
+
+    // Parse with a given output format, caching the result per format.
+    async function parseAs(format) {
+      if (resultCache[format]) return resultCache[format];
+      const t0 = performance.now();
+      const parser = new PdfOcr({
+        ocrEnabled: false,
+        outputFormat: format,
+        quiet: true,
+      });
+      try {
+        const result = await parser.parse(currentFile);
+        const elapsed = (performance.now() - t0) / 1000;
+        resultCache[format] = { result, elapsed };
+        return resultCache[format];
+      } finally {
+        parser.free();
+      }
+    }
+
+    // --- Render output for the selected format ---
+    async function renderOutput() {
+      if (!currentFile) return;
+      const format = formatSelect.value;
+      setStatus(`Parsing "${currentName}"...`, "loading");
+      try {
+        const { result, elapsed } = await parseAs(format);
+
+        if (format === "json") {
+          output.textContent = JSON.stringify(result, null, 2);
+        } else {
+          // For "markdown" and "text", result.text holds the rendered output.
+          output.textContent = result.text;
+        }
+
+        setStatus(`Parsed ${result.pages.length} page(s) in ${elapsed.toFixed(2)}s`, "success");
+        statsEl.innerHTML = [
+          `<span class="stat"><strong>${result.pages.length}</strong> pages</span>`,
+          `<span class="stat"><strong>${result.text.length.toLocaleString()}</strong> chars</span>`,
+          `<span class="stat"><strong>${elapsed.toFixed(2)}s</strong> elapsed</span>`,
+          `<span class="stat"><strong>${(currentFile.length / 1024).toFixed(0)} KB</strong> file size</span>`,
+        ].join("");
+        outputContainer.classList.add("visible");
+      } catch (err) {
+        setStatus("Parse error: " + err.toString(), "error");
+        console.error(err);
+      }
+    }
+
+    formatSelect.addEventListener("change", renderOutput);
+
+    wrapBtn.addEventListener("click", () => {
+      const wrapped = output.classList.toggle("wrap");
+      wrapBtn.textContent = wrapped ? "Wrap: On" : "Wrap: Off";
+    });
+
+    copyBtn.addEventListener("click", () => {
+      navigator.clipboard.writeText(output.textContent);
+      copyBtn.textContent = "Copied!";
+      setTimeout(() => { copyBtn.textContent = "Copy"; }, 1500);
+    });
+  </script>
+</body>
+</html>
