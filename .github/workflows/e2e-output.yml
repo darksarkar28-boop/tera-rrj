@@ -1,4 +1,4 @@
-# Modified for pujahalder34675-creator/pdfocr standalone CI.
+# Adapted for darksarkar28-boop/tera-rrj.
 name: E2E Output Validation
 
 on:
@@ -120,7 +120,7 @@ jobs:
             standalone-output.json
 
       - name: Add label for changed outputs (PR only)
-        if: github.repository == 'pujahalder34675-creator/pdfocr' && github.event_name == 'pull_request' && steps.compare.outputs.has_changes == 'true'
+        if: github.repository == 'darksarkar28-boop/tera-rrj' && github.event_name == 'pull_request' && steps.compare.outputs.has_changes == 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
@@ -133,7 +133,7 @@ jobs:
 
       - name: Check for approval label (PR only)
         id: check-approved
-        if: github.repository == 'pujahalder34675-creator/pdfocr' && github.event_name == 'pull_request' && steps.compare.outputs.has_changes == 'true'
+        if: github.repository == 'darksarkar28-boop/tera-rrj' && github.event_name == 'pull_request' && steps.compare.outputs.has_changes == 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
@@ -147,7 +147,7 @@ jobs:
             console.log(`Has output-approved label: ${hasApproval}`);
 
       - name: Require approval for output changes
-        if: github.repository == 'pujahalder34675-creator/pdfocr' && steps.compare.outputs.has_changes == 'true' && github.event_name == 'pull_request' && steps.check-approved.outputs.has_approval != 'true'
+        if: github.repository == 'darksarkar28-boop/tera-rrj' && steps.compare.outputs.has_changes == 'true' && github.event_name == 'pull_request' && steps.check-approved.outputs.has_approval != 'true'
         run: |
           echo "::warning::This PR changes pdfocr output. Please review the comparison results."
           echo ""
@@ -162,7 +162,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: compare-outputs
     # Upload only to an explicitly configured dataset; upstream is read-only.
-    if: vars.HF_DATASET_REPO != '' && github.repository == 'pujahalder34675-creator/pdfocr' && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.compare-outputs.outputs.has_changes == 'true'
+    if: vars.HF_DATASET_REPO != '' && github.repository == 'darksarkar28-boop/tera-rrj' && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.compare-outputs.outputs.has_changes == 'true'
 
     steps:
       - name: Checkout repository

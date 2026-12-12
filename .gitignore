@@ -32,21 +32,25 @@ Thumbs.db
 npm-debug.log*
 pnpm-debug.log*
 
-# Test output
+# Local output
 screenshots/
 *.pdf
-!tests/fixtures/*.pdf
+bench_results/
 
 # Temporary files
 tmp/
 temp/
 *.txt
 *.png
-!integration_tests_data/receipt.png
-!integration_tests_data/sample3.docx.doc
-!integration_tests_data/sample.pdf
-!integration_tests_data/filled_acroform.pdf
 deno.json
+
+# Source fixtures, demo inputs and documentation assets
+!tests/fixtures/**/*.pdf
+!/crates/pdfocr/tests/fixtures/**/*.pdf
+!/integration_tests_data/*.pdf
+!/integration_tests_data/receipt.png
+!/demo/docs/*.pdf
+!/docs/src/content/docs/pdfocr/guides/*.png
 
 # Python files
 *venv*

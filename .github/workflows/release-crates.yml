@@ -1,4 +1,4 @@
-# Modified for pujahalder34675-creator/pdfocr standalone CI.
+# Adapted for darksarkar28-boop/tera-rrj.
 name: Release - Crates & CLI
 
 on:
@@ -21,7 +21,7 @@ env:
 
 jobs:
   validate:
-    if: github.repository == 'pujahalder34675-creator/pdfocr' || inputs.dry-run
+    if: github.repository == 'darksarkar28-boop/tera-rrj' || inputs.dry-run
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

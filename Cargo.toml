@@ -13,7 +13,7 @@ members = [
 edition = "2024"
 license = "Apache-2.0"
 # Repository metadata updated for the pdfocr standalone snapshot.
-repository = "https://github.com/pujahalder34675-creator/pdfocr"
+repository = "https://github.com/darksarkar28-boop/tera-rrj"
 
 # The WASM build's ocria-nano runs on tract: its ONNX import and op-registration crates are
 # size-optimized (they run once, at model load); the compute crates (tract-core, tract-linalg)

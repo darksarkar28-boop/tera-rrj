@@ -5,7 +5,7 @@
 If you discover a security vulnerability in PdfOcr, please report it responsibly:
 
 1. **Do NOT open a public issue** for security vulnerabilities
-2. Use [GitHub private vulnerability reporting](https://github.com/pujahalder34675-creator/pdfocr/security/advisories/new) if it is enabled. If unavailable, contact the repository owner privately through their GitHub profile; the upstream security address does not cover this fork.
+2. Use [GitHub private vulnerability reporting](https://github.com/darksarkar28-boop/tera-rrj/security/advisories/new) if it is enabled. If unavailable, contact the repository owner privately through their GitHub profile; the upstream security address does not cover this fork.
 3. Include as much detail as possible:
    - Description of the vulnerability
    - Steps to reproduce

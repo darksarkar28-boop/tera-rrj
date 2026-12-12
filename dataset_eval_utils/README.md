@@ -87,7 +87,7 @@ Reports per-document latency plus TOTAL / AVG-per-doc / MS-per-page rows.
 
 | Provider | Library | Notes |
 |----------|---------|-------|
-| `pdfocr` | [pdfocr](https://github.com/pujahalder34675-creator/pdfocr) | Spatial text extraction with OCR support |
+| `pdfocr` | [pdfocr](https://github.com/darksarkar28-boop/tera-rrj) | Spatial text extraction with OCR support |
 | `pymupdf` | [PyMuPDF](https://pymupdf.readthedocs.io/) | Fast, mature PDF library |
 | `pypdf` | [pypdf](https://pypdf.readthedocs.io/) | Pure-Python PDF library |
 | `markitdown` | [MarkItDown](https://github.com/microsoft/markitdown) | Microsoft's document-to-markdown converter |

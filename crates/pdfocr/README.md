@@ -5,7 +5,7 @@
 
 Rust library and CLI for fast, lightweight PDF and document parsing with spatial text extraction. Runs entirely locally with zero cloud dependencies.
 
-> PdfOcr is also available for [Node.js/TypeScript](https://www.npmjs.com/package/pdfocr), [Python](https://pypi.org/project/pdfocr/), and the [browser (WASM)](https://www.npmjs.com/package/pdfocr-wasm). See the [project README](https://github.com/pujahalder34675-creator/pdfocr) for all options.
+> PdfOcr is also available for [Node.js/TypeScript](https://www.npmjs.com/package/pdfocr), [Python](https://pypi.org/project/pdfocr/), and the [browser (WASM)](https://www.npmjs.com/package/pdfocr-wasm). See the [project README](https://github.com/darksarkar28-boop/tera-rrj) for all options.
 
 ## Installation
 

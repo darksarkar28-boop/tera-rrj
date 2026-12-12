@@ -1,4 +1,4 @@
-# Modified for pujahalder34675-creator/pdfocr standalone CI.
+# Adapted for darksarkar28-boop/tera-rrj.
 name: Release - Docker
 
 on:
@@ -19,12 +19,12 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME_BASE: pujahalder34675-creator/pdfocr-base
-  IMAGE_NAME: pujahalder34675-creator/pdfocr
+  IMAGE_NAME_BASE: darksarkar28-boop/tera-rrj-base
+  IMAGE_NAME: darksarkar28-boop/tera-rrj
 
 jobs:
   build-and-publish-base:
-    if: github.repository == 'pujahalder34675-creator/pdfocr' || inputs.dry-run
+    if: github.repository == 'darksarkar28-boop/tera-rrj' || inputs.dry-run
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -76,7 +76,7 @@ jobs:
           cosign sign --yes "${{ env.REGISTRY }}/${{ env.IMAGE_NAME_BASE }}@${DIGEST}"
 
   build-and-publish-full:
-    if: github.repository == 'pujahalder34675-creator/pdfocr' || inputs.dry-run
+    if: github.repository == 'darksarkar28-boop/tera-rrj' || inputs.dry-run
     runs-on: ubuntu-latest
     permissions:
       contents: write

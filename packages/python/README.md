@@ -1,6 +1,6 @@
 # PdfOcr Python
 
-Python bindings for [PdfOcr](https://github.com/pujahalder34675-creator/pdfocr) — fast, lightweight PDF and document parsing with spatial text extraction.
+Python bindings for [PdfOcr](https://github.com/darksarkar28-boop/tera-rrj) — fast, lightweight PDF and document parsing with spatial text extraction.
 
 ## Installation
 

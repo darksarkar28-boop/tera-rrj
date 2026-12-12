@@ -7,8 +7,8 @@ Thank you for your interest in contributing to PdfOcr! This document provides gu
 1. Fork the repository
 2. Clone your fork:
    ```bash
-   git clone https://github.com/YOUR_USERNAME/pdfocr.git
-   cd pdfocr
+   git clone https://github.com/YOUR_USERNAME/tera-rrj.git
+   cd tera-rrj
    ```
 3. Install prerequisites (see [Development Prerequisites](#development-prerequisites))
 
@@ -229,7 +229,7 @@ dependency exists when Cargo verifies the package. crates.io requires an API
 token for the first version of a crate.
 
 After each crate exists, configure its [crates.io Trusted Publisher](https://crates.io/docs/trusted-publishing)
-for `pujahalder34675-creator/pdfocr`, workflow `release-crates.yml`, and environment
+for `darksarkar28-boop/tera-rrj`, workflow `release-crates.yml`, and environment
 `release`. The GitHub Actions release workflow then requests a short-lived token.
 
 ## Reporting Issues
@@ -255,8 +255,7 @@ For other bugs:
 
 ## Questions?
 
-- Open a [Discussion](https://github.com/pujahalder34675-creator/pdfocr/discussions) for questions
-- Check existing issues before opening new ones
+- Search [existing issues](https://github.com/darksarkar28-boop/tera-rrj/issues) for related questions
 - Read the [README](README.md) for usage documentation
 
 ## License

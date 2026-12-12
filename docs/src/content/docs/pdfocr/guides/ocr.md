@@ -123,8 +123,8 @@ For higher accuracy or GPU-accelerated OCR, you can point PdfOcr at an HTTP OCR 
 
 ```bash
 # Start the EasyOCR server (requires Python)
-git clone https://github.com/pujahalder34675-creator/pdfocr.git
-cd pdfocr/ocr/easyocr
+git clone https://github.com/darksarkar28-boop/tera-rrj.git
+cd tera-rrj/ocr/easyocr
 pip install -r requirements.txt
 python server.py
 
@@ -136,8 +136,8 @@ pdfocr parse document.pdf --ocr-server-url http://localhost:8828/ocr
 
 ```bash
 # Start the PaddleOCR server (requires Python)
-git clone https://github.com/pujahalder34675-creator/pdfocr.git
-cd pdfocr/ocr/paddleocr
+git clone https://github.com/darksarkar28-boop/tera-rrj.git
+cd tera-rrj/ocr/paddleocr
 pip install -r requirements.txt
 python server.py
 

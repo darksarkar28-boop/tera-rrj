@@ -1,10 +1,8 @@
-# Modified for pujahalder34675-creator/pdfocr standalone CI.
+# Adapted for darksarkar28-boop/tera-rrj.
 name: Deploy Demo to GitHub Pages
 
 on:
-  push:
-    branches: [main]
-    paths: [wasm-demo-site/**]
+  # Configure Pages for GitHub Actions before deploying the demo.
   workflow_dispatch:
 
 permissions:
@@ -19,7 +17,7 @@ jobs:
   # deploy-pages can look up the artifact before the artifact service lists it, and fails with
   # 'No artifacts named "github-pages" were found' (actions/deploy-pages issue 451).
   build:
-    if: github.repository == 'pujahalder34675-creator/pdfocr'
+    if: github.repository == 'darksarkar28-boop/tera-rrj'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -54,7 +52,7 @@ jobs:
           path: wasm-demo-site
 
   deploy:
-    if: github.repository == 'pujahalder34675-creator/pdfocr'
+    if: github.repository == 'darksarkar28-boop/tera-rrj'
     needs: build
     runs-on: ubuntu-latest
     permissions:

@@ -8,7 +8,7 @@ sidebar:
 ## OCR HTTP servers
 
 The parser can send rendered page images to an OCR server using the protocol in
-[`OCR_API_SPEC.md`](https://github.com/pujahalder34675-creator/pdfocr/blob/main/OCR_API_SPEC.md).
+[`OCR_API_SPEC.md`](https://github.com/darksarkar28-boop/tera-rrj/blob/main/OCR_API_SPEC.md).
 The repository includes adapters for EasyOCR, PaddleOCR, Surya, Indra and MiniCPM
 under `ocr/`; each has its own model and runtime requirements.
 

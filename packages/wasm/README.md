@@ -1,6 +1,6 @@
 # pdfocr-wasm
 
-Browser/WebAssembly build of [pdfocr](https://github.com/pujahalder34675-creator/pdfocr) — a fast, lightweight PDF parser with spatial text extraction.
+Browser/WebAssembly build of [pdfocr](https://github.com/darksarkar28-boop/tera-rrj) — a fast, lightweight PDF parser with spatial text extraction.
 
 This package runs entirely in the browser. No server, no cloud calls.
 

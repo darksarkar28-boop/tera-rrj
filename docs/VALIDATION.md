@@ -1,6 +1,8 @@
 # pdfocr rebranding and validation
 
-Branch: `rebrand-pdfocr-and-validate`; target: `main`.
+> Historical report from the imported PdfOcr project, branch `rebrand-pdfocr-and-validate`.
+> The results below describe the original author's environment. For this checkout,
+> follow the [build instructions](../README.md#building).
 
 ## Scope and baseline
 

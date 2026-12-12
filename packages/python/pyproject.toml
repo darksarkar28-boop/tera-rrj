@@ -30,9 +30,9 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/pujahalder34675-creator/pdfocr"
-Documentation = "https://github.com/pujahalder34675-creator/pdfocr#readme"
-Repository = "https://github.com/pujahalder34675-creator/pdfocr"
+Homepage = "https://github.com/darksarkar28-boop/tera-rrj"
+Documentation = "https://github.com/darksarkar28-boop/tera-rrj#readme"
+Repository = "https://github.com/darksarkar28-boop/tera-rrj"
 
 [project.scripts]
 pdfocr = "pdfocr.cli:main"

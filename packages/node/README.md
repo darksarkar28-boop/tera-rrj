@@ -1,6 +1,6 @@
 # pdfocr Node.js
 
-Node.js/TypeScript bindings for [pdfocr](https://github.com/pujahalder34675-creator/pdfocr) — fast, lightweight PDF and document parsing with spatial text extraction.
+Node.js/TypeScript bindings for [pdfocr](https://github.com/darksarkar28-boop/tera-rrj) — fast, lightweight PDF and document parsing with spatial text extraction.
 
 ## Installation
 

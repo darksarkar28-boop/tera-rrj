@@ -1,11 +1,11 @@
 # pdfocr
 
-[![CI](https://github.com/pujahalder34675-creator/pdfocr/actions/workflows/ci.yml/badge.svg)](https://github.com/pujahalder34675-creator/pdfocr/actions/workflows/ci.yml)
+[![CI](https://github.com/darksarkar28-boop/tera-rrj/actions/workflows/ci.yml/badge.svg)](https://github.com/darksarkar28-boop/tera-rrj/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 |
-[文档](https://github.com/pujahalder34675-creator/pdfocr/tree/main/docs/src/content/docs/pdfocr/)
+[文档](https://github.com/darksarkar28-boop/tera-rrj/tree/main/docs/src/content/docs/pdfocr/)
 
-[English](README.md) | 简体中文
+[English](README.md) | [हिंदी](docs/QUICKSTART.hi.md) | 简体中文
 
 <img src="https://github.com/user-attachments/assets/07ba6a82-6bb1-4dea-b0ef-cad7df7d1622" alt="out" width="600">
 

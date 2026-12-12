@@ -1,4 +1,4 @@
-# Modified for pujahalder34675-creator/pdfocr standalone CI.
+# Adapted for darksarkar28-boop/tera-rrj.
 name: Sync Docs to Developer Hub
 on:
   push:
@@ -14,7 +14,7 @@ permissions:
 jobs:
   sync-docs:
     # Opt in with an owned docs repository and a scoped DEVELOPER_HUB_TOKEN.
-    if: github.repository == 'pujahalder34675-creator/pdfocr' && vars.DEVELOPER_HUB_REPOSITORY != ''
+    if: github.repository == 'darksarkar28-boop/tera-rrj' && vars.DEVELOPER_HUB_REPOSITORY != ''
     runs-on: ubuntu-latest
     steps:
       - name: Checkout source repo
@@ -58,5 +58,5 @@ jobs:
             exit 0
           fi
           SOURCE_SHA="${GITHUB_SHA::8}"
-          git commit -m "sync: pdfocr docs from pujahalder34675-creator/pdfocr@${SOURCE_SHA}"
+          git commit -m "sync: pdfocr docs from darksarkar28-boop/tera-rrj@${SOURCE_SHA}"
           git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push
