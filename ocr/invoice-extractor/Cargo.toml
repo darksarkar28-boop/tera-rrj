@@ -1,0 +1,19 @@
+[package]
+name = "tera-rrj-invoice-extractor"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/darksarkar28-boop/tera-rrj"
+description = "Feature R34-F57: Pre-Built Invoice, Receipt, PO & GST/VAT Extractor (deterministic line-item arithmetic reconciliation, GSTIN/VAT validation, vendor normalization, >98.5% F1 SLA)"
+
+[dependencies]
+blake3 = "1"
+hex = "0.4"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+tera-rrj-kernel = { path = "../../core/kernel" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[workspace]
