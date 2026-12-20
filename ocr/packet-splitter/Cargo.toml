@@ -1,0 +1,19 @@
+[package]
+name = "tera-rrj-packet-splitter"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/darksarkar28-boop/tera-rrj"
+description = "Feature R34-F56: Multi-Document Packet Boundary & Doc-Type Classifier (ONNX page-embedding boundary splits, 2-page context window, zero-PII doc-type tags, R38 edge-case escalations)"
+
+[dependencies]
+blake3 = "1"
+hex = "0.4"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+tera-rrj-kernel = { path = "../../core/kernel" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[workspace]
