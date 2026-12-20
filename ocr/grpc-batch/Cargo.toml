@@ -1,0 +1,19 @@
+[package]
+name = "tera-rrj-grpc-batch"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/darksarkar28-boop/tera-rrj"
+description = "Feature R34-F50: High-Throughput gRPC & Async Batch Queue API (Tonic gRPC + Redis/NATS + zero-copy S3/R2 presigned streams + per-page poison-PDF isolation)"
+
+[dependencies]
+blake3 = "1"
+hex = "0.4"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+tera-rrj-kernel = { path = "../../core/kernel" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[workspace]
