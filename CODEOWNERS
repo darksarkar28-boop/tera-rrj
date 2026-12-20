@@ -1,0 +1,9 @@
+# Protected governance, CI gate, security auth guard, and engineering standards
+/.github/workflows/ @darksarkar28-boop
+/scripts/ci/ @darksarkar28-boop
+/ci/ @darksarkar28-boop
+/docs/engineering/ @darksarkar28-boop
+/core/auth/ @darksarkar28-boop
+/AGENTS.md @darksarkar28-boop
+/CONTRIBUTING.md @darksarkar28-boop
+/.github/pull_request_template.md @darksarkar28-boop

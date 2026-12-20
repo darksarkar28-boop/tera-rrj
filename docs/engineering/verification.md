@@ -1,0 +1,40 @@
+# Engineering Verification Standard (`tera-rrj`)
+
+## 1. Local & CI Baseline Commands
+Every branch targeting `main` MUST pass all of the following with **0 errors and 0 warnings**:
+
+```bash
+# Rust formatting, strict clippy, and unit/integration tests
+cargo fmt --all -- --check
+cargo clippy --workspace --exclude pdfocr-wasm --exclude pdfocr-napi --exclude pdfocr-python --all-targets -- -D warnings
+cargo test -p tera-rrj-auth -p tera-rrj-adaptive --all-targets
+
+# Python contract & model verification
+python3 -m py_compile packages/python/pdfocr/models.py
+python3 -m unittest discover -s packages/python/tests -p "test_r34_*.py" -v
+
+# Fail-closed PR evidence & diff verification gate
+node --test scripts/ci/verify-pr-evidence.test.mjs
+node scripts/ci/verify-pr-evidence.mjs --pr-body <pr_body.md> --diff <branch.diff> --test-report <report.json>
+```
+
+## 2. Exact 4-Layer 100% Production Completion Checklist
+No feature in Issue #1 (`R34-F01..R34-F40`) or Issue #2 (`R34-F41..R34-F80`) is complete until all four vertical layers are implemented, wired, and verified:
+
+1. **Layer 1 — Real Persistence & SQL Migrations**:
+   - Normalized SQL DDL migration (`IF NOT EXISTS`, composite `(tenant_id, idempotency_key)` unique indexes, `ON DELETE CASCADE`) + real file-backed WAL / SQLite persistent repository classes.
+   - Zero volatile in-memory `HashMap`/`Map` runtime adapters inside production API routes.
+2. **Layer 2 — Complete Domain Logic & Real Cryptography**:
+   - Real cryptography only: `SHA-256`, `HMAC-SHA256`, `BLAKE3`, `AES-256-GCM`, constant-time verification (`subtle::ConstantTimeEq`). Zero FNV-1a, MD5, or toy hashes.
+   - Per-tenant isolation, per-tenant sliding-window circuit breakers (`5` failures / `30s`), per-tenant adaptive token-bucket rate limiters (`429`), `Idempotency-Key` deduplication, optimistic locking (`expected_version` -> `409 Conflict`), immutable usage ledgers, cascading deletes without resurrection, Kahn topological DAG cycle rejection (`400`), CloudEvents 1.0 envelopes, and SSE progress streams.
+3. **Layer 3 — Real Server-Side Auth, Validated Env Secrets & Dedicated Routes**:
+   - Centralized fail-closed `tera-rrj-auth` guard wired to persistent SHA-256 API key lookup + signed HMAC session lookup + validated `TERA_RRJ_SIGNING_SECRET` environment secret (zero hardcoded runtime secrets, zero spoofable `x-actor-roles`, `x-actor-permissions`, `x-token-tenant`, or unverified `x-tenant-id`/`x-actor-id` headers).
+   - 1 dedicated validated REST route per feature PLUS exact roadmap slug alias routes enforcing `400`, `401`, `403`, `404`, `409`, `429`, `200`, `201` with `Cache-Control: no-store`.
+4. **Layer 4 — Mounted Interactive CRUD UI & Positive/Negative Tests**:
+   - Interactive HTML/JS CRUD console mounted inside the real Axum application router wired via authenticated `fetch()` (loading, empty, error, healthy/degraded, and success states).
+   - Comprehensive positive AND negative automated regression tests emitting a JSON test report (`0 failed`, `0 skipped`).
+
+## 3. Master Tracker Issue Safety Rules
+- **NEVER** write `Closes #1`, `Fixes #1`, `Resolves #1`, `Closes #2`, `Fixes #2`, or `Resolves #2` in commits or PR descriptions.
+- **ALWAYS** reference master tracker issues using `Part of #1 (<FEATURE_IDs>)` or `Part of #2 (<FEATURE_IDs>)`.
+- Keep incomplete PRs in **Draft** until all 4 layers and all CI checks are 100% green.

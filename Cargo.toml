@@ -7,17 +7,15 @@ members = [
     "crates/pdfocr-napi",
     "crates/pdfocr-python",
     "crates/pdfocr-wasm",
+    "core/auth",
+    "core/kernel",
 ]
 
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0"
-# Repository metadata updated for the pdfocr standalone snapshot.
 repository = "https://github.com/darksarkar28-boop/tera-rrj"
 
-# The WASM build's ocria-nano runs on tract: its ONNX import and op-registration crates are
-# size-optimized (they run once, at model load); the compute crates (tract-core, tract-linalg)
-# stay at full speed. tract is only built for wasm32 and the `ocria-tract` test feature.
 [profile.release.package.tract-onnx]
 opt-level = "s"
 [profile.release.package.tract-hir]

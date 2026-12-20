@@ -1,0 +1,105 @@
+name: tera-rrj Verification Gate
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  policy:
+    name: tera-rrj Policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2073d973412fa9b1e3a4f2274a14974 # v2.12.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
+
+      - name: Run PR evidence validator unit tests
+        run: node --test scripts/ci/verify-pr-evidence.test.mjs
+
+      - name: Validate PR body and diff (non-draft PRs)
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          printf '%s' "$PR_BODY" > /tmp/pr-body.md
+          git diff "${BASE_SHA}...${HEAD_SHA}" > /tmp/pr.diff
+          node scripts/ci/verify-pr-evidence.mjs --pr-body /tmp/pr-body.md --diff /tmp/pr.diff
+
+  verification-gate:
+    name: tera-rrj Verification Gate
+    needs: [policy]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Enforce policy gate success
+        if: needs.policy.result != 'success'
+        run: |
+          echo "Policy job did not succeed (result=${{ needs.policy.result }}). Failing verification gate."
+          exit 1
+
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2073d973412fa9b1e3a4f2274a14974 # v2.12.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run strict Rust Clippy on core crates
+        run: cargo clippy -p tera-rrj-auth -p tera-rrj-kernel -p tera-rrj-adaptive -p tera-rrj-table-parser -p tera-rrj-indic -p tera-rrj-handwriting -p tera-rrj-searchable -p tera-rrj-platform --all-targets -- -D warnings
+
+      - name: Run Rust & Policy tests and validate JSON report
+        run: |
+          cargo test -p tera-rrj-auth -p tera-rrj-kernel -p tera-rrj-adaptive -p tera-rrj-table-parser -p tera-rrj-indic -p tera-rrj-handwriting -p tera-rrj-searchable -p tera-rrj-platform --all-targets 2>&1 | tee /tmp/rust-test.log
+          python3 - << 'EOF'
+          import json, re
+          log = open("/tmp/rust-test.log").read()
+          passed = sum(int(m) for m in re.findall(r'(\d+) passed;', log))
+          failed = sum(int(m) for m in re.findall(r'(\d+) failed;', log))
+          ignored = sum(int(m) for m in re.findall(r'(\d+) ignored;', log))
+          report = {"total": passed + failed + ignored, "passed": passed, "failed": failed, "skipped": ignored}
+          open("/tmp/test-report.json", "w").write(json.dumps(report, indent=2))
+          print("Generated test report:", report)
+          EOF
+          node scripts/ci/verify-pr-evidence.mjs --test-report /tmp/test-report.json
