@@ -1,0 +1,19 @@
+[package]
+name = "tera-rrj-browser"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/darksarkar28-boop/tera-rrj"
+description = "R34-F08 Browser WASM+WebGPU Zero-Upload OCR wired to tera-rrj-kernel"
+
+[dependencies]
+blake3 = "1"
+hex = "0.4"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+tera-rrj-kernel = { path = "../kernel" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[workspace]
