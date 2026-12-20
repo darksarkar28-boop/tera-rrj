@@ -13,6 +13,7 @@ RUN apt-get update && apt-get install -y \
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
+COPY core/ ./core/
 
 # Enterprise proxies may supply a trusted CA bundle without embedding it in the image:
 # docker build --secret id=ca-certificates,src=/path/to/trusted-ca-bundle.pem .

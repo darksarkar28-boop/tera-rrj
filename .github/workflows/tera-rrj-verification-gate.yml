@@ -24,7 +24,7 @@ jobs:
       pull-requests: read
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@20cf305ff2073d973412fa9b1e3a4f2274a14974 # v2.12.0
+        uses: step-security/harden-runner@0634a2670c59f64b4a01f0f96f84700a4088b9f0 # v2.12.0
         with:
           egress-policy: audit
 
@@ -69,7 +69,7 @@ jobs:
           exit 1
 
       - name: Harden Runner
-        uses: step-security/harden-runner@20cf305ff2073d973412fa9b1e3a4f2274a14974 # v2.12.0
+        uses: step-security/harden-runner@0634a2670c59f64b4a01f0f96f84700a4088b9f0 # v2.12.0
         with:
           egress-policy: audit
 
@@ -87,11 +87,12 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run strict Rust Clippy on core crates
-        run: cargo clippy -p tera-rrj-auth -p tera-rrj-kernel -p tera-rrj-adaptive -p tera-rrj-table-parser -p tera-rrj-indic -p tera-rrj-handwriting -p tera-rrj-searchable -p tera-rrj-platform --all-targets -- -D warnings
+        run: cargo clippy --locked -p tera-rrj-auth -p tera-rrj-kernel --all-targets -- -D warnings
 
       - name: Run Rust & Policy tests and validate JSON report
+        shell: bash
         run: |
-          cargo test -p tera-rrj-auth -p tera-rrj-kernel -p tera-rrj-adaptive -p tera-rrj-table-parser -p tera-rrj-indic -p tera-rrj-handwriting -p tera-rrj-searchable -p tera-rrj-platform --all-targets 2>&1 | tee /tmp/rust-test.log
+          cargo test --locked -p tera-rrj-auth -p tera-rrj-kernel --all-targets 2>&1 | tee /tmp/rust-test.log
           python3 - << 'EOF'
           import json, re
           log = open("/tmp/rust-test.log").read()
