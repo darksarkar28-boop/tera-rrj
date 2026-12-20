@@ -1,0 +1,17 @@
+[package]
+name = "tera-rrj-adaptive"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/darksarkar28-boop/tera-rrj"
+description = "R34-F01 Adaptive Multi-Engine Confidence Router wired to tera-rrj-kernel and tera-rrj-auth"
+
+[dependencies]
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+tera-rrj-kernel = { path = "../kernel" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[workspace]
