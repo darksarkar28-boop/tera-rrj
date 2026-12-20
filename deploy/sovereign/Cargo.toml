@@ -1,0 +1,19 @@
+[package]
+name = "tera-rrj-sovereign"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/darksarkar28-boop/tera-rrj"
+description = "Feature R34-F31: Air-Gapped Sovereign Docker/Helm Bundle with deterministic BLAKE3 manifest pinning and fail-closed egress governance"
+
+[dependencies]
+blake3 = "1"
+hex = "0.4"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+tera-rrj-kernel = { path = "../../core/kernel" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[workspace]
