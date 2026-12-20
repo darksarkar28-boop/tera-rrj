@@ -1,0 +1,22 @@
+[package]
+name = "tera-rrj-zero-retention-ocr"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/darksarkar28-boop/tera-rrj"
+description = "Feature R34-F53: Zero-Retention R08 E2EE Memory-Only OCR Mode (HIPAA/SOC2/GDPR ZDR, local/VPC vLLM-only policy, explicit buffer zeroization, and HMAC-SHA256 signed cryptographic wipe proofs)"
+
+[dependencies]
+blake3 = "1"
+hex = "0.4"
+hmac = "0.12"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+sha2 = "0.10"
+subtle = "2.6"
+tera-rrj-kernel = { path = "../../core/kernel" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[workspace]
