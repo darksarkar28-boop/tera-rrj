@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#243854">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; object-src 'none'; base-uri 'self'">
+  <title>Offline review sample</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="stylesheet" href="./app.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <main>
+    <p class="label">Offline workspace</p>
+    <h1>Review a sample document</h1>
+    <p>This demo saves review actions on this device. It does not upload or sync any files.</p>
+    <p id="connection" role="status"></p>
+    <section aria-labelledby="sample">
+      <h2 id="sample">Sample A</h2>
+      <p id="queue-status" aria-live="polite">Opening local queue…</p>
+      <button id="review" disabled>Mark sample reviewed</button>
+      <button id="clear" disabled>Clear local review</button>
+    </section>
+  </main>
+</body>
+</html>

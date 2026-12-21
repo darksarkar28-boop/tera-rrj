@@ -1,0 +1,10 @@
+:root { color-scheme: light; font: 1rem/1.55 system-ui, sans-serif; color: #14263e; background: #f3f6fa; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 42rem; margin: auto; padding: clamp(1rem, 4vw, 3rem); }
+.label { font-weight: 700; color: #435a78; }
+h1 { font-size: clamp(1.75rem, 6vw, 2.6rem); line-height: 1.15; }
+section { padding: 1rem; background: white; border: 1px solid #c4d0df; border-radius: .6rem; }
+button { min-height: 44px; padding: .45rem .85rem; margin: .25rem; font: inherit; border: 0; border-radius: .35rem; background: #243854; color: white; }
+button:focus-visible { outline: 3px solid #2963a3; outline-offset: 2px; }
+button:disabled { opacity: .55; }
