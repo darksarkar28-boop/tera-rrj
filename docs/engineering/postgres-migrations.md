@@ -132,16 +132,18 @@ and rotation cadence; this runtime only consumes its projected file.
 ### Backup and isolated restore rehearsal
 
 The packaged CI test takes a logical backup of the foundation schema on
-disposable PostgreSQL and restores it transactionally into a fresh database.
+disposable PostgreSQL and restores it transactionally into a second fresh
+cluster with its own TLS certificate and database passwords.
 It checks migration checksums, then uses the packaged runtime over verified
 database TLS to check versioned state, tenant isolation, quota accounting,
 idempotent replay and revoked credentials. A restore-only update proves the
 runtime did not accidentally reconnect to the source database.
 
-CI reuses login roles from its disposable PostgreSQL cluster. A real
-cross-cluster recovery must provision approved roles, grants, credentials,
-TLS roots and signing-key references separately; they are not recovered
-from a schema archive. Restrict and encrypt backups using the approved
+CI recreates the required low-privilege login roles with fresh passwords,
+restores the schema ACLs, and checks that the operator cannot delete audit
+records. A real recovery also needs independent provisioning for login
+roles, credentials, TLS roots and signing-key references: the schema archive
+does not contain these. Validate restored ACLs before allowing access. Restrict and encrypt backups using the approved
 backup system. Restore into an isolated target, validate with scoped test
 credentials and record recovery duration and recovery point before any
 cutover. This rehearsal does not establish production RPO or RTO or replace a

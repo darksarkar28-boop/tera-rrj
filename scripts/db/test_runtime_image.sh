@@ -7,38 +7,42 @@ work=$(mktemp -d)
 suffix=$(openssl rand -hex 8)
 network="rrj-net-$suffix"
 postgres="rrj-db-$suffix"
+postgres_restore="rrj-db-restore-$suffix"
 runtime="rrj-app-$suffix"
 runtime_disabled="rrj-no-console-$suffix"
 runtime_restored="rrj-restore-$suffix"
 image="rrj-ci:$suffix"
 cleanup() {
-    docker rm -fv "$runtime" "$runtime_disabled" "$runtime_restored" "$postgres" >/dev/null 2>&1 || true
+    docker rm -fv "$runtime" "$runtime_disabled" "$runtime_restored" "$postgres_restore" "$postgres" >/dev/null 2>&1 || true
     docker network rm "$network" >/dev/null 2>&1 || true
     docker image rm "$image" >/dev/null 2>&1 || true
     rm -rf "$work"
 }
 trap cleanup EXIT
-openssl req -new -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=database \
-    -addext subjectAltName=DNS:database,DNS:localhost \
-    -keyout "$work/server.key" -out "$work/server.crt" >/dev/null 2>&1
-openssl rand -hex 24 >"$work/password"
-password=$(cat "$work/password")
-printf 'POSTGRES_PASSWORD_FILE=/input/password\n' >"$work/postgres.env"
+start_postgres() {
+    local name="$1" alias="$2" input="$3"
+    mkdir -p "$input"
+    openssl req -new -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$alias" \
+        -addext "subjectAltName=DNS:$alias,DNS:localhost" \
+        -keyout "$input/server.key" -out "$input/server.crt" >/dev/null 2>&1
+    openssl rand -hex 24 >"$input/password"
+    docker run -d --name "$name" --network "$network" --network-alias "$alias" \
+        -p 127.0.0.1::5432 -v "$input:/input:ro" \
+        --entrypoint bash postgres:17 -ec '
+            install -o postgres -g postgres -m 0600 /input/server.key /tmp/server.key
+            install -o postgres -g postgres -m 0644 /input/server.crt /tmp/server.crt
+            install -o postgres -g postgres -m 0600 /input/password /tmp/postgres-password
+            export POSTGRES_PASSWORD_FILE=/tmp/postgres-password
+            exec docker-entrypoint.sh postgres -c ssl=on -c ssl_key_file=/tmp/server.key -c ssl_cert_file=/tmp/server.crt
+        ' >/dev/null
+}
 docker build -f Dockerfile.runtime -t "$image" .
 docker network create "$network" >/dev/null
-docker run -d --name "$postgres" --network "$network" --network-alias database \
-    -p 127.0.0.1::5432 -v "$work:/input:ro" --env-file "$work/postgres.env" \
-    --entrypoint bash postgres:17 -ec '
-        install -o postgres -g postgres -m 0600 /input/server.key /tmp/server.key
-        install -o postgres -g postgres -m 0644 /input/server.crt /tmp/server.crt
-        cp /input/password /tmp/postgres-password
-        chown postgres:postgres /tmp/postgres-password
-        export POSTGRES_PASSWORD_FILE=/tmp/postgres-password
-        exec docker-entrypoint.sh postgres -c ssl=on -c ssl_key_file=/tmp/server.key -c ssl_cert_file=/tmp/server.crt
-    ' >/dev/null
+start_postgres "$postgres" database "$work/source-db"
+password=$(cat "$work/source-db/password")
 pg_addr=$(docker port "$postgres" 5432/tcp)
 export TERA_RRJ_DATABASE_URL="postgresql://postgres:$password@localhost:${pg_addr##*:}/postgres?sslmode=verify-full"
-export PGSSLROOTCERT="$work/server.crt"
+export PGSSLROOTCERT="$work/source-db/server.crt"
 for key in smoke-key console-operator console-viewer console-other; do
     python scripts/db/manage_tenant.py generate-key --key-file "$work/$key"
 done
@@ -109,12 +113,12 @@ PY
 sudo chgrp 10001 "$work/keyring" "$work/keyring/keyring.json"
 sudo chmod 2750 "$work/keyring"
 chmod 0640 "$work/keyring/keyring.json"
-chmod 644 "$work/server.crt"
+chmod 644 "$work/source-db/server.crt"
 printf 'TERA_RRJ_DATABASE_URL=postgresql://smoke_runtime:%s@database:5432/postgres\nTERA_RRJ_BEARER_KEYRING_FILE=/keys/keyring.json\nTERA_RRJ_ENABLED_FEATURES=smoke\nTERA_RRJ_ENABLE_CONSOLE=1\nSSL_CERT_FILE=/tls/ca.crt\n' \
     "$SMOKE_DB_PASSWORD" >"$work/runtime.env"
 docker run -d --name "$runtime" --network "$network" -p 127.0.0.1::8080 \
     --read-only --cap-drop=ALL --security-opt=no-new-privileges \
-    -v "$work/server.crt:/tls/ca.crt:ro" -v "$work/keyring:/keys:ro" \
+    -v "$work/source-db/server.crt:/tls/ca.crt:ro" -v "$work/keyring:/keys:ro" \
     --env-file "$work/runtime.env" "$image" >/dev/null
 export SMOKE_HTTP="http://$(docker port "$runtime" 8080/tcp)"
 export SMOKE_KEYRING="$work/keyring/keyring.json"
@@ -240,7 +244,7 @@ PY
 grep -v '^TERA_RRJ_ENABLE_CONSOLE=' "$work/runtime.env" >"$work/runtime-disabled.env"
 docker run -d --name "$runtime_disabled" --network "$network" -p 127.0.0.1::8080 \
     --read-only --cap-drop=ALL --security-opt=no-new-privileges \
-    -v "$work/server.crt:/tls/ca.crt:ro" -v "$work/keyring:/keys:ro" \
+    -v "$work/source-db/server.crt:/tls/ca.crt:ro" -v "$work/keyring:/keys:ro" \
     --env-file "$work/runtime-disabled.env" "$image" >/dev/null
 disabled_http="http://$(docker port "$runtime_disabled" 8080/tcp)"
 for _ in {1..30}; do
@@ -310,13 +314,47 @@ python scripts/db/manage_tenant.py revoke-key --tenant replicas --key-id replica
 python scripts/db/check_runtime_replicas.py "$SMOKE_HTTP" "$disabled_http" revoked
 unset REPLICA_SMOKE_API_KEY
 
-# Rehearse a logical backup on disposable data only. A fresh database in this
-# isolated cluster shares the existing login roles, but not schema or rows.
+# Rehearse across two disposable PostgreSQL clusters. Restore schema, rows and
+# ACLs without exporting cluster roles or reusing either database password.
+restore_dir="$work/restore-db"
+start_postgres "$postgres_restore" database-restore "$restore_dir"
+chmod 644 "$restore_dir/server.crt"
+restore_addr=$(docker port "$postgres_restore" 5432/tcp)
+export RESTORE_DB_PORT="${restore_addr##*:}"
+export RESTORE_DB_CERT="$restore_dir/server.crt"
+export RESTORE_ADMIN_PASSWORD="$(cat "$restore_dir/password")"
+export RESTORE_RUNTIME_PASSWORD="$(openssl rand -hex 24)"
+export RESTORE_OPERATOR_PASSWORD="$(openssl rand -hex 24)"
+python - <<'RESTORE_PY'
+import os
+import time
+
+import psycopg
+from psycopg import sql
+
+settings = dict(host="localhost", port=os.environ["RESTORE_DB_PORT"], sslmode="verify-full",
+                sslrootcert=os.environ["RESTORE_DB_CERT"], dbname="postgres", connect_timeout=2)
+for _ in range(60):
+    try:
+        connection = psycopg.connect(user="postgres", password=os.environ["RESTORE_ADMIN_PASSWORD"],
+                                     autocommit=True, **settings)
+        break
+    except psycopg.OperationalError:
+        time.sleep(1)
+else:
+    raise RuntimeError("Restore cluster did not become ready over verified TLS")
+with connection:
+    before = connection.execute("SELECT to_regnamespace('tera_rrj')").fetchone()
+    assert before == (None,), "Restore target was not empty"
+    for role, secret in (("smoke_runtime", "RESTORE_RUNTIME_PASSWORD"),
+                         ("smoke_operator", "RESTORE_OPERATOR_PASSWORD")):
+        connection.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+            sql.Identifier(role), sql.Literal(os.environ[secret])))
+    connection.execute("CREATE DATABASE foundation_restore TEMPLATE template0")
+RESTORE_PY
 docker exec --user postgres "$postgres" pg_dump --no-password --username=postgres \
     --dbname=postgres --schema=tera_rrj --format=custom >"$work/foundation.dump"
-docker exec --user postgres "$postgres" createdb --no-password --username=postgres \
-    --template=template0 foundation_restore
-docker exec -i --user postgres "$postgres" pg_restore --no-password --username=postgres \
+docker exec -i --user postgres "$postgres_restore" pg_restore --no-password --username=postgres \
     --dbname=foundation_restore --exit-on-error --single-transaction <"$work/foundation.dump"
 python - <<'RESTORE_PY'
 import os
@@ -324,18 +362,33 @@ import os
 import psycopg
 from scripts.db.migrate_postgres import apply_migrations
 
-with psycopg.connect(os.environ["TERA_RRJ_DATABASE_URL"], dbname="foundation_restore",
-                     autocommit=True, connect_timeout=4) as connection:
+settings = dict(host="localhost", port=os.environ["RESTORE_DB_PORT"], sslmode="verify-full",
+                sslrootcert=os.environ["RESTORE_DB_CERT"], dbname="foundation_restore",
+                connect_timeout=4)
+with psycopg.connect(user="postgres", password=os.environ["RESTORE_ADMIN_PASSWORD"],
+                     autocommit=True, **settings) as connection:
     assert connection.execute("SELECT current_database()").fetchone() == ("foundation_restore",)
     assert apply_migrations(connection) == [], "Restore lost some of the migration ledger"
+    roles = connection.execute("""SELECT rolname, rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls
+        FROM pg_catalog.pg_roles WHERE rolname IN ('smoke_operator', 'smoke_runtime')
+        ORDER BY rolname""").fetchall()
+    assert roles == [("smoke_operator", False), ("smoke_runtime", False)]
+with psycopg.connect(user="smoke_operator", password=os.environ["RESTORE_OPERATOR_PASSWORD"],
+                     **settings) as connection:
+    permitted = connection.execute("""SELECT
+        has_column_privilege(current_user, 'tera_rrj.tera_rrj_operator_audit', 'operation', 'INSERT'),
+        has_table_privilege(current_user, 'tera_rrj.tera_rrj_operator_audit', 'DELETE')
+        """).fetchone()
+    assert permitted == (True, False), "Restore did not preserve least-privilege audit grants"
 RESTORE_PY
 
-sed 's|@database:5432/postgres$|@database:5432/foundation_restore|' \
-    "$work/runtime-disabled.env" >"$work/runtime-restore.env"
-grep -q '@database:5432/foundation_restore$' "$work/runtime-restore.env"
+grep -v '^TERA_RRJ_DATABASE_URL=' "$work/runtime-disabled.env" >"$work/runtime-restore.env"
+printf 'TERA_RRJ_DATABASE_URL=postgresql://smoke_runtime:%s@database-restore:5432/foundation_restore\n' \
+    "$RESTORE_RUNTIME_PASSWORD" >>"$work/runtime-restore.env"
+unset RESTORE_ADMIN_PASSWORD RESTORE_OPERATOR_PASSWORD RESTORE_RUNTIME_PASSWORD
 docker run -d --name "$runtime_restored" --network "$network" -p 127.0.0.1::8080 \
     --read-only --cap-drop=ALL --security-opt=no-new-privileges \
-    -v "$work/server.crt:/tls/ca.crt:ro" -v "$work/keyring:/keys:ro" \
+    -v "$restore_dir/server.crt:/tls/ca.crt:ro" -v "$work/keyring:/keys:ro" \
     --env-file "$work/runtime-restore.env" "$image" >/dev/null
 restored_http="http://$(docker port "$runtime_restored" 8080/tcp)"
 for _ in {1..30}; do
@@ -378,7 +431,7 @@ with urlopen(update, timeout=4) as response:
 code, payload = request(source, f"{STATE}/one", smoke)
 assert code == 200 and json.loads(payload)["version"] == 2
 RESTORE_PY
-echo "Fresh database restore preserved migration history, tenant state, quota, replay and revocation."
+echo "Cross-cluster restore preserved migration history, minimum grants, tenant state, quota, replay and revocation."
 
 docker stop -t 10 "$postgres" >/dev/null
 for endpoint in "$SMOKE_HTTP" "$disabled_http"; do
@@ -387,6 +440,8 @@ for endpoint in "$SMOKE_HTTP" "$disabled_http"; do
     code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$endpoint/healthz")
     test "$code" = 204
 done
+# The restored runtime depends on the second cluster, not the stopped source.
+test "$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$restored_http/readyz")" = 204
 docker start "$postgres" >/dev/null
 for endpoint in "$SMOKE_HTTP" "$disabled_http"; do
     for _ in {1..30}; do
