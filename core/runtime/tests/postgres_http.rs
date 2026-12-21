@@ -66,10 +66,10 @@ async fn postgres_api_enforces_auth_scope_and_lifecycle() {
             }).unwrap();
         }
         Client::connect(&dsn, NoTls).unwrap().execute(
-            "INSERT INTO tera_rrj.tera_rrj_usage_quotas (tenant_id, max_units) VALUES ('runtime-a',10)",
+            "INSERT INTO tera_rrj.tera_rrj_usage_quotas (tenant_id, max_units) VALUES ('runtime-a',3)",
             &[],
         ).unwrap();
-        PgUsageLedger::from_pool(pool.clone()).record_usage_once("runtime-a", "test", "initial", 3).unwrap();
+        PgUsageLedger::from_pool(pool.clone()).record_usage_once("runtime-a", "test", "initial", 1).unwrap();
         tera_rrj_runtime::router(pool, ValidatedEnvConfig::from_secret(&[99; 32]).unwrap(), ["test".into()].into(), 4).unwrap()
     }).await.unwrap();
 
@@ -177,6 +177,116 @@ async fn postgres_api_enforces_auth_scope_and_lifecycle() {
         .0,
         StatusCode::CONFLICT
     );
+    // An authenticated tenant without a quota cannot create state.
+    let denied = request(
+        &app,
+        "POST",
+        collection,
+        Some("runtime-key-b"),
+        Some("missing-quota"),
+        Some(json!({"id":"blocked","payload":null})),
+    )
+    .await;
+    assert_eq!(
+        denied,
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"code":"QUOTA_EXCEEDED"})
+        )
+    );
+    assert_eq!(
+        request(
+            &app,
+            "GET",
+            "/api/v1/features/test/state/blocked",
+            Some("runtime-key-b"),
+            None,
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND,
+    );
+    // An existing legacy charge without state must not create an uncharged row.
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            collection,
+            Some("runtime-key-a"),
+            Some("existing-charge"),
+            Some(json!({"id":"initial","payload":null}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT,
+    );
+    assert_eq!(
+        request(
+            &app,
+            "GET",
+            "/api/v1/features/test/state/initial",
+            Some("runtime-key-a"),
+            None,
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND,
+    );
+
+    // Only one of two concurrent operations can reserve the last unit.
+    let left = json!({"id":"race-1","payload":null});
+    let right = json!({"id":"race-2","payload":null});
+    let (a, b) = tokio::join!(
+        request(
+            &app,
+            "POST",
+            collection,
+            Some("runtime-key-a"),
+            Some("race-1"),
+            Some(left.clone())
+        ),
+        request(
+            &app,
+            "POST",
+            collection,
+            Some("runtime-key-a"),
+            Some("race-2"),
+            Some(right.clone())
+        ),
+    );
+    let (winner, loser, winning_body) = match (a.0, b.0) {
+        (StatusCode::CREATED, StatusCode::TOO_MANY_REQUESTS) => ("race-1", "race-2", left),
+        (StatusCode::TOO_MANY_REQUESTS, StatusCode::CREATED) => ("race-2", "race-1", right),
+        outcome => panic!("expected one admitted job and one quota denial: {outcome:?}"),
+    };
+    assert_eq!(
+        request(
+            &app,
+            "GET",
+            &format!("{collection}/{loser}"),
+            Some("runtime-key-a"),
+            None,
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND,
+    );
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            collection,
+            Some("runtime-key-a"),
+            Some(winner),
+            Some(winning_body)
+        )
+        .await
+        .0,
+        StatusCode::OK,
+    );
     assert_eq!(
         request(
             &app,
@@ -208,6 +318,19 @@ async fn postgres_api_enforces_auth_scope_and_lifecycle() {
             .await
             .0,
         StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        request(
+            &app,
+            "GET",
+            "/api/v1/usage",
+            Some("runtime-key-a"),
+            None,
+            None
+        )
+        .await
+        .1["units"],
+        3,
     );
     assert_eq!(
         request(

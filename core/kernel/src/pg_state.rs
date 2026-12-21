@@ -8,7 +8,10 @@ use r2d2_postgres::{
     r2d2::{ManageConnection, Pool, PooledConnection},
 };
 
-use crate::{FeatureStateRecord, KernelError, now_ms, pg_usage::tls_pool};
+use crate::{
+    FeatureStateRecord, KernelError, now_ms,
+    pg_usage::{PgUsageLedger, tls_pool},
+};
 
 pub type TlsPgFeatureStore = PgFeatureStore<PostgresConnectionManager<MakeTlsConnector>>;
 
@@ -98,6 +101,26 @@ impl<M: ManageConnection<Connection = Client>> PgFeatureStore<M> {
         &self,
         record: FeatureStateRecord,
     ) -> Result<(FeatureStateRecord, bool), KernelError> {
+        self.create(record, None)
+    }
+
+    /// Admit a new feature job and charge its server-calculated units in one transaction.
+    /// The record ID is the job ID. Matching state replays are never charged again;
+    /// a pre-existing charge without the corresponding state is an integrity conflict.
+    pub fn create_metered(
+        &self,
+        record: FeatureStateRecord,
+        units: std::num::NonZeroU64,
+    ) -> Result<(FeatureStateRecord, bool), KernelError> {
+        sql_num(units.get())?;
+        self.create(record, Some(units.get()))
+    }
+
+    fn create(
+        &self,
+        record: FeatureStateRecord,
+        units: Option<u64>,
+    ) -> Result<(FeatureStateRecord, bool), KernelError> {
         validate_present(&[
             &record.tenant_id,
             &record.id,
@@ -141,6 +164,20 @@ impl<M: ManageConnection<Connection = Client>> PgFeatureStore<M> {
             )
             .map_err(|_| db_error("cannot insert feature state"))?;
         let result = if inserted == 1 {
+            if let Some(units) = units {
+                let (_, replay) = PgUsageLedger::<M>::charge_in_transaction(
+                    &mut tx,
+                    &record.tenant_id,
+                    &self.feature_id,
+                    &record.id,
+                    units,
+                )?;
+                if replay {
+                    return Err(KernelError::IdempotencyConflict(
+                        "job already has a usage charge without matching state".into(),
+                    ));
+                }
+            }
             (record, false)
         } else {
             let stmt = format!(

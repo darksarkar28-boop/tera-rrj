@@ -1,6 +1,6 @@
 //! Opt-in HTTP composition root for the PostgreSQL foundation.
 #![cfg(feature = "serve")]
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -192,7 +192,7 @@ async fn create<M: ManageConnection<Connection = Client>>(
             };
             let (record, replay) = runtime
                 .store(&feature)?
-                .create_idempotent(state)
+                .create_metered(state, NonZeroU64::MIN)
                 .map_err(failure)?;
             Ok((
                 if replay {

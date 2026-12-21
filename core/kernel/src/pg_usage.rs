@@ -6,7 +6,7 @@ use native_tls::TlsConnector;
 use postgres_native_tls::MakeTlsConnector;
 use r2d2_postgres::{
     PostgresConnectionManager,
-    postgres::{Client, Config, GenericClient, IsolationLevel, config::SslMode},
+    postgres::{Client, Config, GenericClient, IsolationLevel, Transaction, config::SslMode},
     r2d2::{ManageConnection, Pool, PooledConnection},
 };
 
@@ -100,6 +100,26 @@ impl<M: ManageConnection<Connection = Client>> PgUsageLedger<M> {
         job_id: &str,
         units: u64,
     ) -> Result<(UsageLedgerEntry, bool), KernelError> {
+        let mut connection = self.connection()?;
+        let mut tx = connection
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .map_err(|_| unavailable("cannot begin usage transaction"))?;
+        let result = Self::charge_in_transaction(&mut tx, tenant_id, feature_id, job_id, units)?;
+        tx.commit()
+            .map_err(|_| unavailable("cannot commit usage transaction"))?;
+        Ok(result)
+    }
+
+    // Used by lifecycle operations that must commit their state and charge together.
+    pub(crate) fn charge_in_transaction(
+        tx: &mut Transaction<'_>,
+        tenant_id: &str,
+        feature_id: &str,
+        job_id: &str,
+        units: u64,
+    ) -> Result<(UsageLedgerEntry, bool), KernelError> {
         if units == 0
             || [tenant_id, feature_id, job_id]
                 .iter()
@@ -110,12 +130,6 @@ impl<M: ManageConnection<Connection = Client>> PgUsageLedger<M> {
             ));
         }
         let units_db = numeric(units)?;
-        let mut connection = self.connection()?;
-        let mut tx = connection
-            .build_transaction()
-            .isolation_level(IsolationLevel::ReadCommitted)
-            .start()
-            .map_err(|_| unavailable("cannot begin usage transaction"))?;
         // Serializes writers for this tenant across connections and service replicas.
         tx.query_one(
             "SELECT pg_catalog.pg_advisory_xact_lock(721836, pg_catalog.hashtext($1))",
@@ -135,7 +149,6 @@ impl<M: ManageConnection<Connection = Client>> PgUsageLedger<M> {
                 job_id: job_id.into(), units_consumed: units, recorded_at_ms: stored(row.get(2))?,
                 entry_checksum: row.get(3),
             };
-            tx.commit().map_err(|_| unavailable("cannot commit usage transaction"))?;
             return Ok((entry, true));
         }
         let quota = tx
@@ -148,7 +161,7 @@ impl<M: ManageConnection<Connection = Client>> PgUsageLedger<M> {
                 KernelError::RateLimited("no usage quota configured for tenant".into())
             })?;
         let limit = stored(quota.get(0))?;
-        let used = Self::total(&mut tx, tenant_id)?;
+        let used = Self::total(tx, tenant_id)?;
         if used.checked_add(units).is_none_or(|next| next > limit) {
             return Err(KernelError::RateLimited(
                 "tenant usage would exceed configured quota".into(),
@@ -168,8 +181,6 @@ impl<M: ManageConnection<Connection = Client>> PgUsageLedger<M> {
              VALUES ($1, $2, $3, $4, $5, $6, $7)",
             &[&entry_id, &tenant_id, &feature_id, &job_id, &units_db, &numeric(ts)?, &entry_checksum],
         ).map_err(|_| unavailable("cannot persist usage charge"))?;
-        tx.commit()
-            .map_err(|_| unavailable("cannot commit usage charge"))?;
         Ok((
             UsageLedgerEntry {
                 entry_id,

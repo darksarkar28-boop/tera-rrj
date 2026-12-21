@@ -50,3 +50,23 @@ usage against the new runtime. If verification fails, keep the old runtime
 on the untouched source files; preserve the target for diagnosis and use a
 new empty target for another attempt. If the database connection drops at
 commit, inspect the target before retrying rather than assuming rollback.
+
+## Runtime write quotas
+
+Before enabling the HTTP runtime, configure an explicit `max_units` row in
+`tera_rrj.tera_rrj_usage_quotas` for each tenant allowed to create jobs.
+A new `POST /api/v1/features/{feature}/state` admits a job and charges one
+server-defined unit in the same transaction. A missing or exhausted quota
+returns `429 QUOTA_EXCEEDED` and leaves neither state nor a charge. The
+request cannot set its own price. Replaying the same idempotency key and
+payload returns the existing live record even at the ceiling. Reads and
+updates are not billed by this foundation endpoint, and deletion does not
+refund usage. This endpoint admits a state record; it does not execute a
+domain engine or set that engine's pricing.
+
+Keep quota changes under an operator role; the runtime needs read access to
+the quota table, not write access. If an operator changes a ceiling while
+the runtime is serving traffic, acquire the same transaction-scoped lock
+before writing: `pg_advisory_xact_lock(721836, hashtext(tenant_id))`, where
+`tenant_id` is the tenant parameter. Hold the lock through commit. A lower
+ceiling never deletes or rewrites charges already committed.

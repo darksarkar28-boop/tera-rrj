@@ -60,6 +60,7 @@ async fn serve() -> Result<(), &'static str> {
             .batch_execute(
                 "SELECT 1 FROM tera_rrj.tera_rrj_auth_api_keys LIMIT 0;
              SELECT 1 FROM tera_rrj.tera_rrj_usage_ledger LIMIT 0;
+             SELECT 1 FROM tera_rrj.tera_rrj_usage_quotas LIMIT 0;
              SELECT 1 FROM tera_rrj.tera_rrj_feature_state LIMIT 0;",
             )
             .map_err(|_| "required PostgreSQL schema or grants are missing")?;
