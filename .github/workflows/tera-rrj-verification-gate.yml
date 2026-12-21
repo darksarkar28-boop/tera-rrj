@@ -83,7 +83,7 @@ jobs:
         env:
           TERA_RRJ_TEST_DATABASE_URL: postgresql://postgres:migration-tests@localhost:${{ job.services.postgres.ports[5432] }}/postgres
         run: python -m unittest discover -s scripts/db -p 'test_*.py' -v
-      - name: Apply database schema and verify the Rust auth store
+      - name: Apply database schema and verify the Rust stores
         env:
           TERA_RRJ_DATABASE_URL: postgresql://postgres:migration-tests@localhost:${{ job.services.postgres.ports[5432] }}/postgres
           TERA_RRJ_TEST_DATABASE_URL: postgresql://postgres:migration-tests@localhost:${{ job.services.postgres.ports[5432] }}/postgres
@@ -91,6 +91,8 @@ jobs:
           python scripts/db/migrate_postgres.py
           cargo clippy --locked -p tera-rrj-auth --features postgres --all-targets -- -D warnings
           cargo test --locked -p tera-rrj-auth --features postgres
+          cargo clippy --locked -p tera-rrj-kernel --features postgres --all-targets -- -D warnings
+          cargo test --locked -p tera-rrj-kernel --features postgres
 
   verification-gate:
     name: tera-rrj Verification Gate

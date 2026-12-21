@@ -12,6 +12,9 @@
 //! - CloudEvents 1.0 envelope & `[SES-2]` structured error envelope.
 //! - Bounded 1000-event non-blocking `OtelRingBuffer`.
 
+#[cfg(feature = "postgres")]
+pub mod pg_usage;
+
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

@@ -351,21 +351,21 @@ fn copy_dylib_to_target_deps(lib_dir: &Path) {
         return;
     }
 
-    // OUT_DIR is typically target/<profile>/build/<pkg>-<hash>/out
-    // We want target/<profile>/deps which is 3 levels up then into deps
+    // Cargo has used both build/<pkg>-<hash>/out and build/<pkg>/<hash>/out.
+    // Locate their common build directory rather than assuming a fixed depth.
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    if let Some(build_dir) = out_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
+    if let Some(profile_dir) = out_dir
+        .ancestors()
+        .find(|path| path.file_name().is_some_and(|name| name == "build"))
+        .and_then(Path::parent)
     {
-        let deps_dir = build_dir.join("deps");
-        if deps_dir.is_dir() {
-            let dst = deps_dir.join(dylib_name);
-            fs::copy(&src, &dst).unwrap_or_else(|e| {
-                panic!("failed to copy {} to {}: {e}", src.display(), dst.display())
-            });
-        }
+        let deps_dir = profile_dir.join("deps");
+        fs::create_dir_all(&deps_dir)
+            .unwrap_or_else(|e| panic!("failed to create {}: {e}", deps_dir.display()));
+        let dst = deps_dir.join(dylib_name);
+        fs::copy(&src, &dst).unwrap_or_else(|e| {
+            panic!("failed to copy {} to {}: {e}", src.display(), dst.display())
+        });
     }
 }
 

@@ -43,3 +43,21 @@ call it in a bounded blocking worker rather than on a reactor thread.
 
 Wiring an application to this store is a separate step from deploying the schema.
 The migration command does not copy credentials out of the file-backed store.
+
+## Using the PostgreSQL usage ledger
+
+Enable the kernel crate's `postgres` feature to use `TlsPgUsageLedger`. It
+requires TLS and verifies the database hostname. Configure one nonnegative
+`tera_rrj_usage_quotas.max_units` per tenant before charging. An absent quota
+rejects new charges. The application role needs SELECT and INSERT on
+`tera_rrj_usage_ledger` and SELECT on `tera_rrj_usage_quotas`; it should not be
+able to update or delete usage. Grant the required schema USAGE separately.
+
+Quota administrators should acquire
+`pg_advisory_xact_lock(721836, hashtext(tenant_id))` with the target tenant
+bound as a parameter in the same transaction as a quota change. This orders
+quota changes with active charges. All workers should charge through the new
+ledger and use the same stable job ID for retries, not write ledger rows directly.
+Stop and reconcile any pre-existing duplicate tenant/feature/job charges before
+applying migration 0017; the unique index deliberately refuses to discard data.
+No file-based usage is imported, and feature services still need wiring.
