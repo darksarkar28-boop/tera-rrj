@@ -1,9 +1,10 @@
 //! Feature `R34-F43`: Pixel-Exact Bounding-Box & Citation Anchor JSON (`ocr/bbox-anchors`).
 //!
-//! Validates normalized bounding boxes (`[x0, y0, x1, y1]`), page numbers, skew angles,
-//! and IoU error bounds; computes SHA-256 span digests and BLAKE3 provenance hashes;
-//! enforces `<2.0px` IoU error SLA; and persists records with WAL idempotency, optimistic
-//! locking, audit chaining, OpenTelemetry telemetry, and CloudEvents envelopes.
+//! The persisted service checks normalized coordinates and caller-reported
+//! accuracy. The geometry module independently projects a calibrated OCR
+//! rectangle into the original source raster for highlighting.
+
+pub mod geometry;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
