@@ -13,6 +13,8 @@
 //! - Bounded 1000-event non-blocking `OtelRingBuffer`.
 
 #[cfg(feature = "postgres")]
+pub mod pg_state;
+#[cfg(feature = "postgres")]
 pub mod pg_usage;
 
 use hmac::{Hmac, Mac};

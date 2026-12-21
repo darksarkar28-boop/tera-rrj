@@ -61,3 +61,18 @@ ledger and use the same stable job ID for retries, not write ledger rows directl
 Stop and reconcile any pre-existing duplicate tenant/feature/job charges before
 applying migration 0017; the unique index deliberately refuses to discard data.
 No file-based usage is imported, and feature services still need wiring.
+
+## Using PostgreSQL feature state
+
+Migration 0018 adds the shared lifecycle store. Use `TlsPgFeatureStore` in
+the kernel crate's `postgres` feature and bind it to a stable feature ID.
+Pass only the tenant resolved by authenticated application code. The store
+namespaces IDs and idempotency keys by feature and tenant, rejects conflicting
+replays, uses row locks for versioned updates, and retains soft-delete
+tombstones. Reads return explicit database failures rather than empty results.
+List calls are bounded and use the last record ID as their next cursor.
+
+The application role needs schema USAGE and SELECT, INSERT, and UPDATE on
+`tera_rrj_feature_state`, not DELETE. This does not provision feature-specific
+extensions, migrate WAL files, or make a state write and a quota charge one
+transaction. Wire callers and migrate data before changing production storage.

@@ -34,28 +34,34 @@ fn stored(value: i64) -> Result<u64, KernelError> {
 impl TlsPgUsageLedger {
     /// Connect with mandatory TLS and OS certificate/hostname verification.
     pub fn connect(dsn: &str, max_connections: u32) -> Result<Self, KernelError> {
-        if max_connections == 0 {
-            return Err(KernelError::Validation("pool size must be positive".into()));
-        }
-        let mut config: Config = dsn
-            .parse()
-            .map_err(|_| KernelError::Validation("invalid database configuration".into()))?;
-        config
-            .ssl_mode(SslMode::Require)
-            .connect_timeout(Duration::from_secs(5));
-        let tls =
-            TlsConnector::new().map_err(|_| unavailable("unable to configure PostgreSQL TLS"))?;
-        let pool = Pool::builder()
-            .max_size(max_connections)
-            .min_idle(Some(1))
-            .connection_timeout(Duration::from_secs(5))
-            .build(PostgresConnectionManager::new(
-                config,
-                MakeTlsConnector::new(tls),
-            ))
-            .map_err(|_| unavailable("cannot initialize PostgreSQL usage pool"))?;
-        Ok(Self::from_pool(pool))
+        Ok(Self::from_pool(tls_pool(dsn, max_connections)?))
     }
+}
+
+pub(crate) fn tls_pool(
+    dsn: &str,
+    max_connections: u32,
+) -> Result<Pool<PostgresConnectionManager<MakeTlsConnector>>, KernelError> {
+    if max_connections == 0 {
+        return Err(KernelError::Validation("pool size must be positive".into()));
+    }
+    let mut config: Config = dsn
+        .parse()
+        .map_err(|_| KernelError::Validation("invalid database configuration".into()))?;
+    config
+        .ssl_mode(SslMode::Require)
+        .connect_timeout(Duration::from_secs(5));
+    let tls = TlsConnector::new().map_err(|_| unavailable("unable to configure PostgreSQL TLS"))?;
+    let pool = Pool::builder()
+        .max_size(max_connections)
+        .min_idle(Some(1))
+        .connection_timeout(Duration::from_secs(5))
+        .build(PostgresConnectionManager::new(
+            config,
+            MakeTlsConnector::new(tls),
+        ))
+        .map_err(|_| unavailable("cannot initialize PostgreSQL usage pool"))?;
+    Ok(pool)
 }
 
 impl<M: ManageConnection<Connection = Client>> PgUsageLedger<M> {
