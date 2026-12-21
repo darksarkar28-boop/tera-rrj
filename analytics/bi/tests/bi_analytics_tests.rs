@@ -1,13 +1,9 @@
 use tempfile::TempDir;
 use tera_rrj_bi::{
     BiAnalyticsAdapter, EVENT_TYPE, FEATURE_ID, ROUTE_ALIAS, ROUTE_SHORT, ReportScheduleRequest,
-    ReportScheduleUpdateRequest, mint_signed_embed_token, verify_signed_embed_token,
+    ReportScheduleUpdateRequest,
 };
 use tera_rrj_kernel::{DagEdge, DagNode, DagSpec, KernelError};
-
-fn valid_secret() -> Vec<u8> {
-    b"r34-f23-test-signing-key-32bytes".to_vec()
-}
 
 fn sample_req() -> ReportScheduleRequest {
     ReportScheduleRequest {
@@ -23,9 +19,9 @@ fn sample_req() -> ReportScheduleRequest {
 }
 
 #[test]
-fn create_mints_signed_embed_token_and_verifies_constant_time() {
+fn create_persists_schedule_without_embed_credentials() {
     let dir = TempDir::new().unwrap();
-    let adapter = BiAnalyticsAdapter::open(dir.path(), valid_secret()).unwrap();
+    let adapter = BiAnalyticsAdapter::open(dir.path()).unwrap();
 
     assert_eq!(FEATURE_ID, "R34-F23");
     assert_eq!(ROUTE_SHORT, "/api/v2/tera_rrj/bi");
@@ -48,13 +44,9 @@ fn create_mints_signed_embed_token_and_verifies_constant_time() {
     assert_eq!(adapter.usage_units("tenant-a"), 1);
     assert!(!adapter.otel_snapshot().is_empty());
 
-    let verify_now = resp.embed_token_expires_at_epoch_secs - 10;
-    let claims = adapter
-        .verify_embed_token(&resp.embed_token, "tenant-a", verify_now)
-        .unwrap();
-    assert_eq!(claims.tenant_id, "tenant-a");
-    assert_eq!(claims.dashboard_id, "exec_overview_q4");
-
+    let payload = serde_json::to_value(&resp).unwrap();
+    assert!(payload.get("embed_token").is_none());
+    assert!(payload.get("embed_token_expires_at_epoch_secs").is_none());
     let events = adapter.build_sse_events("tenant-a", &resp.id).unwrap();
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].specversion, "1.0");
@@ -62,77 +54,23 @@ fn create_mints_signed_embed_token_and_verifies_constant_time() {
 }
 
 #[test]
-fn rejects_embed_token_ttl_above_900_or_zero() {
-    let secret = valid_secret();
-    assert!(matches!(
-        mint_signed_embed_token(&secret, "tenant-a", "dash-1", 0, 1_700_000_000),
-        Err(KernelError::Validation(_))
-    ));
-    assert!(matches!(
-        mint_signed_embed_token(&secret, "tenant-a", "dash-1", 901, 1_700_000_000),
-        Err(KernelError::Validation(_))
-    ));
-
+fn rejects_embed_ttl_above_900_or_zero() {
     let dir = TempDir::new().unwrap();
-    let adapter = BiAnalyticsAdapter::open(dir.path(), secret).unwrap();
-    let mut bad_req = sample_req();
-    bad_req.embed_ttl_secs = 1_200;
-    assert!(matches!(
-        adapter.create_or_replay("tenant-a", "idem-ttl", bad_req),
-        Err(KernelError::Validation(_))
-    ));
-}
-
-#[test]
-fn rejects_short_signing_secret_fail_closed() {
-    let dir = TempDir::new().unwrap();
-    let short_secret = b"too-short-secret".to_vec();
-    assert!(matches!(
-        BiAnalyticsAdapter::open(dir.path(), short_secret.clone()),
-        Err(KernelError::Validation(_))
-    ));
-    assert!(matches!(
-        mint_signed_embed_token(&short_secret, "tenant-a", "dash-1", 300, 1_700_000_000),
-        Err(KernelError::Validation(_))
-    ));
-    assert!(matches!(
-        verify_signed_embed_token(&short_secret, "emb1.aa.bb", "tenant-a", 1_700_000_000),
-        Err(KernelError::Validation(_))
-    ));
-}
-
-#[test]
-fn rejects_cross_tenant_expired_and_tampered_embed_tokens() {
-    let secret = valid_secret();
-    let now = 1_700_000_000u64;
-    let token = mint_signed_embed_token(&secret, "tenant-a", "dash-exec", 120, now).unwrap();
-
-    // Cross-tenant reuse rejected
-    assert!(matches!(
-        verify_signed_embed_token(&secret, &token, "tenant-b", now + 30),
-        Err(KernelError::Validation(_))
-    ));
-
-    // Expired token rejected (boundary at == expires_at)
-    assert!(matches!(
-        verify_signed_embed_token(&secret, &token, "tenant-a", now + 120),
-        Err(KernelError::Validation(_))
-    ));
-
-    // Tampered signature rejected
-    let mut tampered = token.clone();
-    let last_char = tampered.pop().unwrap();
-    tampered.push(if last_char == '0' { '1' } else { '0' });
-    assert!(matches!(
-        verify_signed_embed_token(&secret, &tampered, "tenant-a", now + 30),
-        Err(KernelError::Validation(_))
-    ));
+    let adapter = BiAnalyticsAdapter::open(dir.path()).unwrap();
+    for ttl in [0, 901] {
+        let mut bad_req = sample_req();
+        bad_req.embed_ttl_secs = ttl;
+        assert!(matches!(
+            adapter.create_or_replay("tenant-a", "ttl", bad_req),
+            Err(KernelError::Validation(_))
+        ));
+    }
 }
 
 #[test]
 fn enforces_idempotent_replay_and_409_payload_conflict() {
     let dir = TempDir::new().unwrap();
-    let adapter = BiAnalyticsAdapter::open(dir.path(), valid_secret()).unwrap();
+    let adapter = BiAnalyticsAdapter::open(dir.path()).unwrap();
 
     let (first, r1) = adapter
         .create_or_replay("tenant-a", "idem-dup", sample_req())
@@ -156,7 +94,7 @@ fn enforces_idempotent_replay_and_409_payload_conflict() {
 #[test]
 fn enforces_strict_tenant_isolation_on_get_list_update_delete() {
     let dir = TempDir::new().unwrap();
-    let adapter = BiAnalyticsAdapter::open(dir.path(), valid_secret()).unwrap();
+    let adapter = BiAnalyticsAdapter::open(dir.path()).unwrap();
 
     let (created, _) = adapter
         .create_or_replay("tenant-a", "idem-iso", sample_req())
@@ -191,7 +129,7 @@ fn enforces_strict_tenant_isolation_on_get_list_update_delete() {
 #[test]
 fn enforces_optimistic_locking_409_and_updates_schedule() {
     let dir = TempDir::new().unwrap();
-    let adapter = BiAnalyticsAdapter::open(dir.path(), valid_secret()).unwrap();
+    let adapter = BiAnalyticsAdapter::open(dir.path()).unwrap();
 
     let (created, _) = adapter
         .create_or_replay("tenant-a", "idem-upd", sample_req())
@@ -230,7 +168,7 @@ fn enforces_optimistic_locking_409_and_updates_schedule() {
 #[test]
 fn soft_delete_prevents_resurrection_and_preserves_usage_ledger() {
     let dir = TempDir::new().unwrap();
-    let adapter = BiAnalyticsAdapter::open(dir.path(), valid_secret()).unwrap();
+    let adapter = BiAnalyticsAdapter::open(dir.path()).unwrap();
 
     let (created, _) = adapter
         .create_or_replay("tenant-a", "idem-del", sample_req())
@@ -253,7 +191,7 @@ fn soft_delete_prevents_resurrection_and_preserves_usage_ledger() {
 fn persists_records_and_tombstones_across_wal_restart() {
     let dir = TempDir::new().unwrap();
     let created_id = {
-        let adapter = BiAnalyticsAdapter::open(dir.path(), valid_secret()).unwrap();
+        let adapter = BiAnalyticsAdapter::open(dir.path()).unwrap();
         let (created, _) = adapter
             .create_or_replay("tenant-a", "idem-keep", sample_req())
             .unwrap();
@@ -266,7 +204,7 @@ fn persists_records_and_tombstones_across_wal_restart() {
         (created.id, to_del.id)
     };
 
-    let reopened = BiAnalyticsAdapter::open(dir.path(), valid_secret()).unwrap();
+    let reopened = BiAnalyticsAdapter::open(dir.path()).unwrap();
     let loaded = reopened.get("tenant-a", &created_id.0).unwrap();
     assert_eq!(loaded.dashboard_id, "exec_overview_q4");
     assert!(matches!(
@@ -279,7 +217,7 @@ fn persists_records_and_tombstones_across_wal_restart() {
 #[test]
 fn validates_widget_filters_cron_sla_degraded_mode_and_cyclic_dag() {
     let dir = TempDir::new().unwrap();
-    let adapter = BiAnalyticsAdapter::open(dir.path(), valid_secret()).unwrap();
+    let adapter = BiAnalyticsAdapter::open(dir.path()).unwrap();
 
     let mut dup_widget = sample_req();
     dup_widget.allowed_widgets = vec!["kpi_1".into(), "kpi_1".into()];

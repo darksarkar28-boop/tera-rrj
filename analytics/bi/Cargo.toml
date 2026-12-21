@@ -4,16 +4,14 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/darksarkar28-boop/tera-rrj"
-description = "Feature R34-F23: R37 Embedded Analytics & Executive Dashboards with HMAC-SHA256 signed embed tokens and tenant-scoped widget validation"
+description = "Feature R34-F23: R37 Embedded Analytics & Executive Dashboards with RS256 embed grants and tenant-scoped widget validation"
 
 [dependencies]
 blake3 = "1"
 hex = "0.4"
-hmac = "0.12"
+jsonwebtoken = { version = "=10.3.0", features = ["aws_lc_rs"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
-sha2 = "0.10"
-subtle = "2.6"
 tera-rrj-kernel = { path = "../../core/kernel" }
 
 [dev-dependencies]

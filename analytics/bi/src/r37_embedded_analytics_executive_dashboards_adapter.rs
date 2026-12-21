@@ -1,8 +1,7 @@
 //! Thin adapter for `R34-F23` R37 Embedded Analytics & Executive Dashboards.
 
 use crate::r37_embedded_analytics_executive_dashboards_schema::{
-    ENTITY_TABLE, EmbedTokenClaims, ReportScheduleRequest, ReportScheduleResponse,
-    ReportScheduleUpdateRequest, validate_signing_secret,
+    ENTITY_TABLE, ReportScheduleRequest, ReportScheduleResponse, ReportScheduleUpdateRequest,
 };
 use crate::r37_embedded_analytics_executive_dashboards_service::BiAnalyticsService;
 use std::path::Path;
@@ -21,8 +20,7 @@ pub struct BiAnalyticsAdapter {
 }
 
 impl BiAnalyticsAdapter {
-    pub fn open(data_dir: impl AsRef<Path>, signing_secret: Vec<u8>) -> Result<Self, KernelError> {
-        validate_signing_secret(&signing_secret)?;
+    pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, KernelError> {
         let dir = data_dir.as_ref();
         let repo = Arc::new(WalEntityRepository::open(
             dir.join(format!("{ENTITY_TABLE}.wal")),
@@ -36,7 +34,7 @@ impl BiAnalyticsAdapter {
             DEFAULT_RATE_REFILL_PER_SEC,
         ));
         let otel = Arc::new(OtelRingBuffer::new(OTEL_RING_CAPACITY));
-        let service = BiAnalyticsService::new(repo, ledger, resilience, otel, signing_secret)?;
+        let service = BiAnalyticsService::new(repo, ledger, resilience, otel);
         Ok(Self { service })
     }
 
@@ -74,16 +72,6 @@ impl BiAnalyticsAdapter {
         id: &str,
     ) -> Result<FeatureStateRecord, KernelError> {
         self.service.soft_delete(tenant_id, id)
-    }
-
-    pub fn verify_embed_token(
-        &self,
-        token: &str,
-        expected_tenant_id: &str,
-        now_epoch_secs: u64,
-    ) -> Result<EmbedTokenClaims, KernelError> {
-        self.service
-            .verify_embed_token(token, expected_tenant_id, now_epoch_secs)
     }
 
     pub fn set_tenant_degraded(&self, tenant_id: &str, degraded: bool) {

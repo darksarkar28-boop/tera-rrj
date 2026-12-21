@@ -10,18 +10,9 @@ pub const ROUTE_ALIAS: &str = "/api/v2/tera_rrj/r37-embedded-analytics-executive
 pub const EVENT_TYPE: &str = "com.signet.r34.r37_embedded_analytics_executive_dashboards.v1";
 pub const ENTITY_TABLE: &str = "tera_rrj_report_schedules_f23";
 
-pub const MIN_SIGNING_SECRET_LEN: usize = 32;
 pub const MAX_EMBED_TOKEN_TTL_SECS: u64 = 900;
 pub const RENDER_P95_SLA_MS: u64 = 250;
 const MAX_ALLOWED_WIDGETS: usize = 64;
-
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
-pub struct EmbedTokenClaims {
-    pub tenant_id: String,
-    pub dashboard_id: String,
-    pub issued_at_epoch_secs: u64,
-    pub expires_at_epoch_secs: u64,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReportScheduleRequest {
@@ -63,9 +54,7 @@ pub struct ReportScheduleResponse {
     pub cron_schedule: String,
     pub render_p95_ms: u64,
     pub sla_met: bool,
-    pub embed_token: String,
     pub embed_ttl_secs: u64,
-    pub embed_token_expires_at_epoch_secs: u64,
     pub schedule_digest_blake3: String,
     pub degraded_mode: bool,
     pub execution_plan: Vec<String>,
@@ -73,16 +62,6 @@ pub struct ReportScheduleResponse {
     pub audit_checksum: String,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
-}
-
-pub fn validate_signing_secret(secret: &[u8]) -> Result<(), KernelError> {
-    if secret.len() < MIN_SIGNING_SECRET_LEN {
-        return Err(KernelError::Validation(format!(
-            "signing secret length {} is below minimum required {MIN_SIGNING_SECRET_LEN} bytes",
-            secret.len()
-        )));
-    }
-    Ok(())
 }
 
 pub fn validate_identifier(field: &str, value: &str) -> Result<(), KernelError> {
