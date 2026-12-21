@@ -62,6 +62,12 @@ export function mountPalette({ dialog, trigger, visiblePaths, navigate }) {
   }, { signal });
   dialog.addEventListener("keydown", event => {
     if (event.isComposing) return;
+    // Native search inputs otherwise consume the first Escape to clear text.
+    if (event.key === "Escape") {
+      event.preventDefault();
+      dialog.close();
+      return;
+    }
     if (event.key === "Enter" && document.activeElement === search && buttons.length) {
       event.preventDefault();
       buttons[0].click();
