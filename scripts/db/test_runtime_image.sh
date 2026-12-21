@@ -310,24 +310,6 @@ python scripts/db/manage_tenant.py revoke-key --tenant replicas --key-id replica
 python scripts/db/check_runtime_replicas.py "$SMOKE_HTTP" "$disabled_http" revoked
 unset REPLICA_SMOKE_API_KEY
 
-docker stop -t 10 "$postgres" >/dev/null
-for endpoint in "$SMOKE_HTTP" "$disabled_http"; do
-    code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$endpoint/readyz")
-    test "$code" = 503
-    code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$endpoint/healthz")
-    test "$code" = 204
-done
-docker start "$postgres" >/dev/null
-for endpoint in "$SMOKE_HTTP" "$disabled_http"; do
-    for _ in {1..30}; do
-        code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$endpoint/readyz" || true)
-        if [[ "$code" = 204 ]]; then
-            break
-        fi
-        sleep 1
-    done
-    test "$code" = 204
-done
 # Rehearse a logical backup on disposable data only. A fresh database in this
 # isolated cluster shares the existing login roles, but not schema or rows.
 docker exec --user postgres "$postgres" pg_dump --no-password --username=postgres \
@@ -398,6 +380,24 @@ assert code == 200 and json.loads(payload)["version"] == 2
 RESTORE_PY
 echo "Fresh database restore preserved migration history, tenant state, quota, replay and revocation."
 
+docker stop -t 10 "$postgres" >/dev/null
+for endpoint in "$SMOKE_HTTP" "$disabled_http"; do
+    code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$endpoint/readyz")
+    test "$code" = 503
+    code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$endpoint/healthz")
+    test "$code" = 204
+done
+docker start "$postgres" >/dev/null
+for endpoint in "$SMOKE_HTTP" "$disabled_http"; do
+    for _ in {1..30}; do
+        code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$endpoint/readyz" || true)
+        if [[ "$code" = 204 ]]; then
+            break
+        fi
+        sleep 1
+    done
+    test "$code" = 204
+done
 # Recovery is meaningful only if the same runtime containers stayed up.
 for app in "$runtime" "$runtime_disabled" "$runtime_restored"; do
     docker stop -t 10 "$app" >/dev/null
