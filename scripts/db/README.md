@@ -70,3 +70,25 @@ the runtime is serving traffic, acquire the same transaction-scoped lock
 before writing: `pg_advisory_xact_lock(721836, hashtext(tenant_id))`, where
 `tenant_id` is the tenant parameter. Hold the lock through commit. A lower
 ceiling never deletes or rewrites charges already committed.
+
+## Deploying the opt-in HTTP service
+
+Build `docker build -f Dockerfile.runtime -t tera-rrj-runtime .`. This
+image is separate from the CLI image and runs as UID/GID 10001. Run the
+migrations with a separate migration role before deploying the runtime.
+Grant the runtime role schema usage, read access to auth credentials and
+quota ceilings, read/insert access to the usage ledger, and
+read/insert/update access to feature state. Do not give it schema-owner
+permissions or quota-write access.
+
+Supply `TERA_RRJ_DATABASE_URL`, `TERA_RRJ_ENABLED_FEATURES`, a
+hostname-verified database CA, and `TERA_RRJ_BEARER_KEYRING_FILE` via
+your deployment system. Mount the keyring **directory** read-only and give
+the runtime group read access to the key file (for example mode 0640);
+mounting only the file can hide atomic replacements. Verify the secret
+manager actually projects new files before retiring an existing key.
+Publish HTTP only through your trusted HTTPS ingress, or bind the
+published host port to loopback. Use `/healthz` as a liveness probe;
+exercise an authenticated API call for database readiness. Production
+secret rotation and the actual ingress must still be verified for each
+deployment.

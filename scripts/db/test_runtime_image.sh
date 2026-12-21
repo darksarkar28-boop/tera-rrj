@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Disposable deployment test. Never point this at a persistent database.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d)
+suffix=$(openssl rand -hex 8)
+network="rrj-net-$suffix"
+postgres="rrj-db-$suffix"
+runtime="rrj-app-$suffix"
+image="rrj-ci:$suffix"
+cleanup() {
+    docker rm -fv "$runtime" "$postgres" >/dev/null 2>&1 || true
+    docker network rm "$network" >/dev/null 2>&1 || true
+    docker image rm "$image" >/dev/null 2>&1 || true
+    rm -rf "$work"
+}
+trap cleanup EXIT
+openssl req -new -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=database \
+    -addext subjectAltName=DNS:database,DNS:localhost \
+    -keyout "$work/server.key" -out "$work/server.crt" >/dev/null 2>&1
+openssl rand -hex 24 >"$work/password"
+password=$(cat "$work/password")
+auth=$(openssl rand -hex 24)
+printf 'POSTGRES_PASSWORD_FILE=/input/password\n' >"$work/postgres.env"
+docker build -f Dockerfile.runtime -t "$image" .
+docker network create "$network" >/dev/null
+docker run -d --name "$postgres" --network "$network" --network-alias database \
+    -p 127.0.0.1::5432 -v "$work:/input:ro" --env-file "$work/postgres.env" \
+    --entrypoint bash postgres:17 -ec '
+        install -o postgres -g postgres -m 0600 /input/server.key /tmp/server.key
+        install -o postgres -g postgres -m 0644 /input/server.crt /tmp/server.crt
+        cp /input/password /tmp/postgres-password
+        chown postgres:postgres /tmp/postgres-password
+        export POSTGRES_PASSWORD_FILE=/tmp/postgres-password
+        exec docker-entrypoint.sh postgres -c ssl=on -c ssl_key_file=/tmp/server.key -c ssl_cert_file=/tmp/server.crt
+    ' >/dev/null
+pg_addr=$(docker port "$postgres" 5432/tcp)
+export TERA_RRJ_DATABASE_URL="postgresql://postgres:$password@localhost:${pg_addr##*:}/postgres?sslmode=verify-full"
+export PGSSLROOTCERT="$work/server.crt"
+export SMOKE_API_KEY="$auth"
+export SMOKE_DB_PASSWORD="$(openssl rand -hex 24)"
+python - <<'PY'
+import hashlib
+import os
+import time
+
+import psycopg
+from psycopg import sql
+from scripts.db.migrate_postgres import apply_migrations
+
+for _ in range(60):
+    try:
+        connection = psycopg.connect(os.environ["TERA_RRJ_DATABASE_URL"], autocommit=True, connect_timeout=2)
+        break
+    except psycopg.OperationalError:
+        time.sleep(1)
+else:
+    raise RuntimeError("Disposable PostgreSQL did not start with verified TLS")
+with connection:
+    apply_migrations(connection)
+    connection.execute("INSERT INTO tera_rrj.tera_rrj_usage_quotas VALUES ('smoke', 1)")
+    connection.execute(
+        """INSERT INTO tera_rrj.tera_rrj_auth_api_keys
+           (id, tenant_id, actor_id, key_hash_sha256, roles_json, created_at_ms, updated_at_ms)
+           VALUES ('smoke-key', 'smoke', 'smoke-operator', %s, '["operator"]', 1, 1)""",
+        (hashlib.sha256(os.environ["SMOKE_API_KEY"].encode()).hexdigest(),),
+    )
+    connection.execute(sql.SQL("CREATE ROLE smoke_runtime LOGIN PASSWORD {}").format(
+        sql.Literal(os.environ["SMOKE_DB_PASSWORD"])))
+    connection.execute("GRANT USAGE ON SCHEMA tera_rrj TO smoke_runtime")
+    connection.execute("""GRANT SELECT ON tera_rrj.tera_rrj_auth_api_keys,
+                       tera_rrj.tera_rrj_auth_sessions, tera_rrj.tera_rrj_usage_quotas TO smoke_runtime""")
+    connection.execute("GRANT SELECT, INSERT ON tera_rrj.tera_rrj_usage_ledger TO smoke_runtime")
+    connection.execute("GRANT SELECT, INSERT, UPDATE ON tera_rrj.tera_rrj_feature_state TO smoke_runtime")
+PY
+# Match the non-root runtime group without making the key globally readable.
+mkdir "$work/keyring"
+python - "$work/keyring/keyring.json" <<'PY'
+import json
+import secrets
+import sys
+with open(sys.argv[1], "w") as keyring:
+    json.dump({"active_key_id": "primary", "keys": [
+        {"id": "primary", "secret_b64url": secrets.token_urlsafe(48)}
+    ]}, keyring)
+PY
+sudo chgrp 10001 "$work/keyring" "$work/keyring/keyring.json"
+chmod 0750 "$work/keyring"
+chmod 0640 "$work/keyring/keyring.json"
+chmod 644 "$work/server.crt"
+printf 'TERA_RRJ_DATABASE_URL=postgresql://smoke_runtime:%s@database:5432/postgres\nTERA_RRJ_BEARER_KEYRING_FILE=/keys/keyring.json\nTERA_RRJ_ENABLED_FEATURES=smoke\nSSL_CERT_FILE=/tls/ca.crt\n' \
+    "$SMOKE_DB_PASSWORD" >"$work/runtime.env"
+docker run -d --name "$runtime" --network "$network" -p 127.0.0.1::8080 \
+    --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+    -v "$work/server.crt:/tls/ca.crt:ro" -v "$work/keyring:/keys:ro" \
+    --env-file "$work/runtime.env" "$image" >/dev/null
+export SMOKE_HTTP="http://$(docker port "$runtime" 8080/tcp)"
+python - <<'PY'
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+
+def request(method, path, body=None, *, auth=True, idem=""):
+    headers = {"Content-Type": "application/json", "Idempotency-Key": idem}
+    if auth:
+        headers["X-API-Key"] = os.environ["SMOKE_API_KEY"]
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(os.environ["SMOKE_HTTP"] + path, data, headers, method=method)
+    try:
+        result = urllib.request.urlopen(req, timeout=3)
+    except urllib.error.HTTPError as error:
+        result = error
+    with result:
+        return result.status, result.read()
+
+for _ in range(60):
+    try:
+        if request("GET", "/healthz", auth=False)[0] == 204:
+            break
+    except (urllib.error.URLError, TimeoutError, ConnectionError):
+        pass
+    time.sleep(1)
+else:
+    raise RuntimeError("Runtime container did not become healthy")
+route = "/api/v1/features/smoke/state"
+assert request("GET", "/api/v1/usage", auth=False)[0] == 401
+assert request("POST", route, {"id": "one", "payload": {}}, idem="one")[0] == 201
+assert request("POST", route, {"id": "one", "payload": {}}, idem="one")[0] == 200
+assert request("POST", route, {"id": "two", "payload": {}}, idem="two")[0] == 429
+assert request("GET", route + "/two")[0] == 404
+assert json.loads(request("GET", "/api/v1/usage")[1]) == {"units": 1}
+print("Container deployment passed: verified TLS, auth, quota, replay, and rollback.")
+PY
