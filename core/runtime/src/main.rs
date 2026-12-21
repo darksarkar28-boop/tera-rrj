@@ -64,6 +64,12 @@ async fn serve() -> Result<(), &'static str> {
     .await
     .map_err(|_| "database worker unavailable")??;
     let app = tera_rrj_runtime::router(pool, auth, features, size as usize)?;
+    let app = match env::var("TERA_RRJ_ENABLE_CONSOLE") {
+        Err(env::VarError::NotPresent) => app,
+        Ok(value) if value == "0" => app,
+        Ok(value) if value == "1" => tera_rrj_runtime::console::mount(app),
+        _ => return Err("TERA_RRJ_ENABLE_CONSOLE must be 0 or 1"),
+    };
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .map_err(|_| "cannot bind HTTP listener")?;

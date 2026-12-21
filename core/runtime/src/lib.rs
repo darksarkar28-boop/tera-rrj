@@ -1,5 +1,6 @@
 //! Opt-in HTTP composition root for the PostgreSQL foundation.
 #![cfg(feature = "serve")]
+pub mod console;
 use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc, time::Duration};
 
 use axum::{

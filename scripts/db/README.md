@@ -98,3 +98,13 @@ before removing a replica to avoid flapping on a brief capacity spike.
 On Unix, SIGTERM (including container stop) stops accepting new requests
 and lets in-flight requests finish; set an appropriate shutdown grace
 period. Verify secret rotation and ingress in each real deployment.
+
+### Optional operator console
+
+Set `TERA_RRJ_ENABLE_CONSOLE=1` to serve `/console` on the runtime
+origin. Leave it unset or set it to `0` to disable the console. Use
+HTTPS (or loopback for local verification). The page uses a tenant API
+key and the same authorization and quota checks as direct API calls.
+The console itself does not store the key, send browser cookies, or
+run OCR. Use **Clear session** before leaving the console open on a
+shared workstation. This operator surface is not the public SaaS app.

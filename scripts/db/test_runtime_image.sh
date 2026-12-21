@@ -39,6 +39,9 @@ pg_addr=$(docker port "$postgres" 5432/tcp)
 export TERA_RRJ_DATABASE_URL="postgresql://postgres:$password@localhost:${pg_addr##*:}/postgres?sslmode=verify-full"
 export PGSSLROOTCERT="$work/server.crt"
 export SMOKE_API_KEY="$auth"
+export CONSOLE_OPERATOR_KEY="$(openssl rand -hex 24)"
+export CONSOLE_VIEWER_KEY="$(openssl rand -hex 24)"
+export CONSOLE_OTHER_KEY="$(openssl rand -hex 24)"
 export SMOKE_DB_PASSWORD="$(openssl rand -hex 24)"
 python - <<'PY'
 import hashlib
@@ -66,6 +69,19 @@ with connection:
            VALUES ('smoke-key', 'smoke', 'smoke-operator', %s, '["operator"]', 1, 1)""",
         (hashlib.sha256(os.environ["SMOKE_API_KEY"].encode()).hexdigest(),),
     )
+    connection.execute("INSERT INTO tera_rrj.tera_rrj_usage_quotas VALUES ('console', 1)")
+    for ident, tenant, role, env in [
+        ("console-operator", "console", "operator", "CONSOLE_OPERATOR_KEY"),
+        ("console-viewer", "console", "viewer", "CONSOLE_VIEWER_KEY"),
+        ("console-other", "other", "operator", "CONSOLE_OTHER_KEY"),
+    ]:
+        connection.execute(
+            """INSERT INTO tera_rrj.tera_rrj_auth_api_keys
+               (id, tenant_id, actor_id, key_hash_sha256, roles_json, created_at_ms, updated_at_ms)
+               VALUES (%s, %s, %s, %s, %s, 1, 1)""",
+            (ident, tenant, ident, hashlib.sha256(os.environ[env].encode()).hexdigest(),
+             '["' + role + '"]'),
+        )
     connection.execute(sql.SQL("CREATE ROLE smoke_runtime LOGIN PASSWORD {}").format(
         sql.Literal(os.environ["SMOKE_DB_PASSWORD"])))
     connection.execute("GRANT USAGE ON SCHEMA tera_rrj TO smoke_runtime")
@@ -89,7 +105,7 @@ sudo chgrp 10001 "$work/keyring" "$work/keyring/keyring.json"
 sudo chmod 2750 "$work/keyring"
 chmod 0640 "$work/keyring/keyring.json"
 chmod 644 "$work/server.crt"
-printf 'TERA_RRJ_DATABASE_URL=postgresql://smoke_runtime:%s@database:5432/postgres\nTERA_RRJ_BEARER_KEYRING_FILE=/keys/keyring.json\nTERA_RRJ_ENABLED_FEATURES=smoke\nSSL_CERT_FILE=/tls/ca.crt\n' \
+printf 'TERA_RRJ_DATABASE_URL=postgresql://smoke_runtime:%s@database:5432/postgres\nTERA_RRJ_BEARER_KEYRING_FILE=/keys/keyring.json\nTERA_RRJ_ENABLED_FEATURES=smoke\nTERA_RRJ_ENABLE_CONSOLE=1\nSSL_CERT_FILE=/tls/ca.crt\n' \
     "$SMOKE_DB_PASSWORD" >"$work/runtime.env"
 docker run -d --name "$runtime" --network "$network" -p 127.0.0.1::8080 \
     --read-only --cap-drop=ALL --security-opt=no-new-privileges \
@@ -179,6 +195,8 @@ assert request("GET", usage, bearer=new_token)[0] == 200
 print("Container deployment passed: verified TLS, auth, quota, replay, rollback, and live key rotation.")
 PY
 
+
+python scripts/db/test_runtime_console.py
 
 docker stop -t 10 "$postgres" >/dev/null
 code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$SMOKE_HTTP/readyz")
