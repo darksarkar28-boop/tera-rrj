@@ -9,9 +9,10 @@ network="rrj-net-$suffix"
 postgres="rrj-db-$suffix"
 runtime="rrj-app-$suffix"
 runtime_disabled="rrj-no-console-$suffix"
+runtime_restored="rrj-restore-$suffix"
 image="rrj-ci:$suffix"
 cleanup() {
-    docker rm -fv "$runtime" "$runtime_disabled" "$postgres" >/dev/null 2>&1 || true
+    docker rm -fv "$runtime" "$runtime_disabled" "$runtime_restored" "$postgres" >/dev/null 2>&1 || true
     docker network rm "$network" >/dev/null 2>&1 || true
     docker image rm "$image" >/dev/null 2>&1 || true
     rm -rf "$work"
@@ -327,8 +328,78 @@ for endpoint in "$SMOKE_HTTP" "$disabled_http"; do
     done
     test "$code" = 204
 done
+# Rehearse a logical backup on disposable data only. A fresh database in this
+# isolated cluster shares the existing login roles, but not schema or rows.
+docker exec --user postgres "$postgres" pg_dump --no-password --username=postgres \
+    --dbname=postgres --schema=tera_rrj --format=custom >"$work/foundation.dump"
+docker exec --user postgres "$postgres" createdb --no-password --username=postgres \
+    --template=template0 foundation_restore
+docker exec -i --user postgres "$postgres" pg_restore --no-password --username=postgres \
+    --dbname=foundation_restore --exit-on-error --single-transaction <"$work/foundation.dump"
+python - <<'RESTORE_PY'
+import os
+
+import psycopg
+from scripts.db.migrate_postgres import apply_migrations
+
+with psycopg.connect(os.environ["TERA_RRJ_DATABASE_URL"], dbname="foundation_restore",
+                     autocommit=True, connect_timeout=4) as connection:
+    assert connection.execute("SELECT current_database()").fetchone() == ("foundation_restore",)
+    assert apply_migrations(connection) == [], "Restore lost some of the migration ledger"
+RESTORE_PY
+
+sed 's|@database:5432/postgres$|@database:5432/foundation_restore|' \
+    "$work/runtime-disabled.env" >"$work/runtime-restore.env"
+grep -q '@database:5432/foundation_restore$' "$work/runtime-restore.env"
+docker run -d --name "$runtime_restored" --network "$network" -p 127.0.0.1::8080 \
+    --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+    -v "$work/server.crt:/tls/ca.crt:ro" -v "$work/keyring:/keys:ro" \
+    --env-file "$work/runtime-restore.env" "$image" >/dev/null
+restored_http="http://$(docker port "$runtime_restored" 8080/tcp)"
+for _ in {1..30}; do
+    code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$restored_http/readyz" || true)
+    if [[ "$code" = 204 ]]; then
+        break
+    fi
+    sleep 1
+done
+test "$code" = 204
+RESTORED_HTTP="$restored_http" python - <<'RESTORE_PY'
+import json
+import os
+from urllib.request import Request, urlopen
+
+from scripts.db.check_runtime_replicas import request, STATE, USAGE
+
+restored = os.environ["RESTORED_HTTP"]
+source = os.environ["SMOKE_HTTP"]
+smoke = os.environ["SMOKE_API_KEY"]
+revoked = os.environ["CONSOLE_VIEWER_KEY"]
+other = os.environ["CONSOLE_OTHER_KEY"]
+assert request(restored, USAGE, revoked)[0] == 401
+assert request(restored, f"{STATE}/one", other)[0] == 404
+code, payload = request(restored, f"{STATE}/one", smoke)
+record = json.loads(payload)
+assert code == 200 and record["version"] == 2
+assert json.loads(record["payload_json"]) == {"checked_column_grants": True}
+assert request(restored, STATE, smoke, job="one")[0] == 200
+assert request(restored, STATE, smoke, job="after-restore")[0] == 429
+assert request(restored, f"{STATE}/after-restore", smoke)[0] == 404
+code, payload = request(restored, USAGE, smoke)
+assert code == 200 and json.loads(payload) == {"units": 1}
+# The same container config must not accidentally point back at the source.
+update = Request(restored + STATE + "/one", method="PUT",
+                 headers={"Content-Type": "application/json", "X-API-Key": smoke},
+                 data=json.dumps({"version": 2, "payload": {"restore_only": True}}).encode())
+with urlopen(update, timeout=4) as response:
+    assert response.status == 200 and json.load(response)["version"] == 3
+code, payload = request(source, f"{STATE}/one", smoke)
+assert code == 200 and json.loads(payload)["version"] == 2
+RESTORE_PY
+echo "Fresh database restore preserved migration history, tenant state, quota, replay and revocation."
+
 # Recovery is meaningful only if the same runtime containers stayed up.
-for app in "$runtime" "$runtime_disabled"; do
+for app in "$runtime" "$runtime_disabled" "$runtime_restored"; do
     docker stop -t 10 "$app" >/dev/null
     test "$(docker inspect -f '{{.State.ExitCode}}' "$app")" = 0
 done
