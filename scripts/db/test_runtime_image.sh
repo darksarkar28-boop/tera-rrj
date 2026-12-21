@@ -282,6 +282,15 @@ python scripts/db/manage_tenant.py revoke-key --tenant replicas --key-id replica
 python scripts/db/check_runtime_replicas.py "$SMOKE_HTTP" "$disabled_http" revoked
 unset REPLICA_SMOKE_API_KEY
 
+# Two tenants can use the same feature, record ID and idempotency key independently.
+for tenant in isolated-a isolated-b; do
+    python scripts/db/manage_tenant.py generate-key --key-file "$work/$tenant"
+    python scripts/db/manage_tenant.py set-quota --tenant "$tenant" --units 1 --reference CI-ISOLATION
+    register_key "$tenant" "$tenant" operator
+done
+ISOLATION_A_KEY="$(cat "$work/isolated-a")" ISOLATION_B_KEY="$(cat "$work/isolated-b")" \
+    python scripts/db/check_runtime_replicas.py "$SMOKE_HTTP" "$disabled_http" isolation
+
 # Rehearse across two disposable PostgreSQL clusters. Restore schema, rows and
 # ACLs without exporting cluster roles or reusing either database password.
 restore_dir="$work/restore-db"
