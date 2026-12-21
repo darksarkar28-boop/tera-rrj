@@ -99,3 +99,59 @@ fn malformed_or_overlapping_spans_produce_no_partial_output() {
     assert!(output.stdout.is_empty());
     assert_eq!(output.stderr, b"input limit exceeded\n");
 }
+
+#[test]
+fn joins_explicit_split_row_and_preserves_a_matching_column_span() {
+    let pages = json!([
+        {"page":3,"headers":["Account","Notes","Period"],"rows":[
+            [{"text":"A"},{"text":"Start of note","colspan":2}]
+        ]},
+        {"page":4,"headers":["Account","Notes","Period"],"continues_previous":true,
+         "continues_split_row":true,"rows":[
+            [{"text":""},{"text":"continued note","colspan":2}],
+            [{"text":"B"},{"text":"Paid"},{"text":"June"}]
+        ]}
+    ]);
+    let html = request("html", pages.clone());
+    assert_eq!(html.as_array().unwrap().len(), 1);
+    assert_eq!(html[0]["last_page"], 4);
+    let content = html[0]["content"].as_str().unwrap();
+    assert!(content.contains(
+        "<tr><td>A</td><td colspan=\"2\">Start of note\ncontinued note</td></tr><tr><td>B"
+    ));
+    assert_eq!(content.matches("<tr>").count(), 3);
+    let csv = request("csv", pages);
+    assert!(
+        csv[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("\"A\",\"Start of note\ncontinued note\",\"\"\r\n")
+    );
+}
+
+#[test]
+fn ambiguous_split_rows_keep_both_fragments_without_data_loss() {
+    let mut pages = json!([
+        {"page":3,"headers":["a","b"],"rows":[[{"text":"left","colspan":2}]]},
+        {"page":4,"headers":["a","b"],"continues_previous":true,
+         "continues_split_row":true,"rows":[[{"text":"right"},{"text":"other"}]]}
+    ]);
+    let result = request("html", pages.clone());
+    assert_eq!(result.as_array().unwrap().len(), 2);
+    assert_eq!(result[1]["separated_continuation"], true);
+    assert!(result[0]["content"].as_str().unwrap().contains("left"));
+    assert!(result[1]["content"].as_str().unwrap().contains("right"));
+    pages[0]["rows"] = json!([[{"text":"above","rowspan":2},{"text":"first"}],[{"text":"tail"}]]);
+    let result = request("html", pages.clone());
+    assert_eq!(result.as_array().unwrap().len(), 2);
+    assert!(result[0]["content"].as_str().unwrap().contains("tail"));
+    pages[1]["continues_split_row"] = false.into();
+    let result = request("html", pages);
+    assert_eq!(result.as_array().unwrap().len(), 1);
+    assert!(
+        result[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<tr><td>tail</td></tr><tr><td>right")
+    );
+}

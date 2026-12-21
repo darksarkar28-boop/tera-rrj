@@ -6,7 +6,7 @@ const MAX_COLUMNS: usize = 64;
 const MAX_SLOTS: usize = 32_768;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TablePage {
     pub page: u32,
@@ -15,9 +15,12 @@ pub struct TablePage {
     /// True only when the upstream layout identified this as a continuation.
     #[serde(default)]
     pub continues_previous: bool,
+    /// Upstream explicitly identified the first body row as a split continuation.
+    #[serde(default)]
+    pub continues_split_row: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cell {
     pub text: String,
@@ -166,18 +169,19 @@ fn flat_row<'a>(out: &mut String, format: Format, cells: impl Iterator<Item = &'
     });
 }
 
-/// Reconstruct compatible consecutive fragments. Source spans must terminate on
-/// the page that supplied them; different page schemas are never silently joined.
-/// Plain-text formats place merged cell text only at its origin.
-pub fn rebuild(pages: &[TablePage], format: Format) -> Result<Vec<TableOutput>, &'static str> {
-    use std::fmt::Write as _;
+fn compatible(previous: &TablePage, next: &TablePage) -> bool {
+    next.continues_previous
+        && previous.page.checked_add(1) == Some(next.page)
+        && previous.headers == next.headers
+}
+
+fn validate(pages: &[TablePage]) -> Result<usize, &'static str> {
     if pages.is_empty() || pages.len() > MAX_PAGES {
         return Err("invalid page count");
     }
     let mut total_slots = 0usize;
     let mut total_text = 0usize;
     let mut previous = None;
-    let mut output: Vec<TableOutput> = Vec::new();
     for page in pages {
         if page.page == 0 || previous.is_some_and(|p: &TablePage| p.page >= page.page) {
             return Err("pages must be in increasing order");
@@ -206,11 +210,77 @@ pub fn rebuild(pages: &[TablePage], format: Format) -> Result<Vec<TableOutput>, 
             }
             total_text += value.len();
         }
+        layout(page)?;
+        previous = Some(page);
+    }
+    Ok(total_text)
+}
+
+fn join_split_row(previous: &mut TablePage, next: &mut TablePage, text_budget: &mut usize) -> bool {
+    if !compatible(previous, next) {
+        return false;
+    }
+    let (Some(tail), Some(front)) = (previous.rows.last_mut(), next.rows.first()) else {
+        return false;
+    };
+    // A seam is safe only when both rows completely cover the same columns with
+    // matching spans and neither row depends on a vertical span. With a validated
+    // grid, full-width coverage also excludes a rowspan arriving from above.
+    let full_width = |cells: &[Cell]| {
+        cells.iter().all(|cell| cell.rowspan == 1)
+            && cells.iter().map(|cell| cell.colspan).sum::<usize>() == previous.headers.len()
+    };
+    if !full_width(tail)
+        || !full_width(front)
+        || tail.len() != front.len()
+        || !tail.iter().zip(front).all(|(a, b)| a.colspan == b.colspan)
+    {
+        return false;
+    }
+    let separators = tail
+        .iter()
+        .zip(front)
+        .filter(|(a, b)| !a.text.is_empty() && !b.text.is_empty())
+        .count();
+    if separators > *text_budget {
+        return false;
+    }
+    *text_budget -= separators;
+    for (a, b) in tail.iter_mut().zip(front) {
+        if !a.text.is_empty() && !b.text.is_empty() {
+            a.text.push('\n');
+        }
+        a.text.push_str(&b.text);
+    }
+    next.rows.remove(0);
+    true
+}
+
+/// Reconstruct compatible consecutive fragments without guessing page seams.
+/// Plain-text formats place horizontally merged cell text only at its origin.
+pub fn rebuild(pages: &[TablePage], format: Format) -> Result<Vec<TableOutput>, &'static str> {
+    use std::borrow::Cow;
+    use std::fmt::Write as _;
+    let mut text_budget = MAX_TEXT_BYTES - validate(pages)?;
+    let mut pages = Cow::Borrowed(pages);
+    let mut separate = vec![false; pages.len()];
+    if pages.iter().any(|page| page.continues_split_row) {
+        let owned = pages.to_mut();
+        separate[0] = owned[0].continues_split_row;
+        for (i, is_separate) in separate.iter_mut().enumerate().skip(1) {
+            let (earlier, later) = owned.split_at_mut(i);
+            if later[0].continues_split_row {
+                *is_separate =
+                    !join_split_row(&mut earlier[i - 1], &mut later[0], &mut text_budget);
+            }
+        }
+    }
+    let mut previous = None;
+    let mut output: Vec<TableOutput> = Vec::new();
+    for (page, separate) in pages.iter().zip(separate) {
+        let width = page.headers.len();
         let grid = layout(page)?;
-        let join = page.continues_previous
-            && previous.is_some_and(|p| {
-                p.page.checked_add(1) == Some(page.page) && p.headers == page.headers
-            });
+        let join = !separate && previous.is_some_and(|p| compatible(p, page));
         if !join {
             if matches!(format, Format::Html)
                 && let Some(prior) = output.last_mut()
@@ -242,7 +312,7 @@ pub fn rebuild(pages: &[TablePage], format: Format) -> Result<Vec<TableOutput>, 
             output.push(TableOutput {
                 first_page: page.page,
                 last_page: page.page,
-                separated_continuation: page.continues_previous,
+                separated_continuation: separate || page.continues_previous,
                 content,
             });
         }
