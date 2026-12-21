@@ -22,7 +22,6 @@ openssl req -new -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=database \
     -keyout "$work/server.key" -out "$work/server.crt" >/dev/null 2>&1
 openssl rand -hex 24 >"$work/password"
 password=$(cat "$work/password")
-auth=$(openssl rand -hex 24)
 printf 'POSTGRES_PASSWORD_FILE=/input/password\n' >"$work/postgres.env"
 docker build -f Dockerfile.runtime -t "$image" .
 docker network create "$network" >/dev/null
@@ -39,13 +38,16 @@ docker run -d --name "$postgres" --network "$network" --network-alias database \
 pg_addr=$(docker port "$postgres" 5432/tcp)
 export TERA_RRJ_DATABASE_URL="postgresql://postgres:$password@localhost:${pg_addr##*:}/postgres?sslmode=verify-full"
 export PGSSLROOTCERT="$work/server.crt"
-export SMOKE_API_KEY="$auth"
-export CONSOLE_OPERATOR_KEY="$(openssl rand -hex 24)"
-export CONSOLE_VIEWER_KEY="$(openssl rand -hex 24)"
-export CONSOLE_OTHER_KEY="$(openssl rand -hex 24)"
+for key in smoke-key console-operator console-viewer console-other; do
+    python scripts/db/manage_tenant.py generate-key --key-file "$work/$key"
+done
+export SMOKE_API_KEY="$(cat "$work/smoke-key")"
+export CONSOLE_OPERATOR_KEY="$(cat "$work/console-operator")"
+export CONSOLE_VIEWER_KEY="$(cat "$work/console-viewer")"
+export CONSOLE_OTHER_KEY="$(cat "$work/console-other")"
+export SMOKE_OPERATOR_DB_PASSWORD="$(openssl rand -hex 24)"
 export SMOKE_DB_PASSWORD="$(openssl rand -hex 24)"
 python - <<'PY'
-import hashlib
 import os
 import time
 
@@ -63,26 +65,15 @@ else:
     raise RuntimeError("Disposable PostgreSQL did not start with verified TLS")
 with connection:
     apply_migrations(connection)
-    connection.execute("INSERT INTO tera_rrj.tera_rrj_usage_quotas VALUES ('smoke', 1)")
-    connection.execute(
-        """INSERT INTO tera_rrj.tera_rrj_auth_api_keys
-           (id, tenant_id, actor_id, key_hash_sha256, roles_json, created_at_ms, updated_at_ms)
-           VALUES ('smoke-key', 'smoke', 'smoke-operator', %s, '["operator"]', 1, 1)""",
-        (hashlib.sha256(os.environ["SMOKE_API_KEY"].encode()).hexdigest(),),
-    )
-    connection.execute("INSERT INTO tera_rrj.tera_rrj_usage_quotas VALUES ('console', 1)")
-    for ident, tenant, role, env in [
-        ("console-operator", "console", "operator", "CONSOLE_OPERATOR_KEY"),
-        ("console-viewer", "console", "viewer", "CONSOLE_VIEWER_KEY"),
-        ("console-other", "other", "operator", "CONSOLE_OTHER_KEY"),
-    ]:
-        connection.execute(
-            """INSERT INTO tera_rrj.tera_rrj_auth_api_keys
-               (id, tenant_id, actor_id, key_hash_sha256, roles_json, created_at_ms, updated_at_ms)
-               VALUES (%s, %s, %s, %s, %s, 1, 1)""",
-            (ident, tenant, ident, hashlib.sha256(os.environ[env].encode()).hexdigest(),
-             '["' + role + '"]'),
-        )
+    connection.execute(sql.SQL("CREATE ROLE smoke_operator LOGIN PASSWORD {}").format(
+        sql.Literal(os.environ["SMOKE_OPERATOR_DB_PASSWORD"])))
+    connection.execute("GRANT USAGE ON SCHEMA tera_rrj TO smoke_operator")
+    connection.execute("""GRANT SELECT, INSERT, UPDATE (revoked_at_ms, updated_at_ms)
+        ON tera_rrj.tera_rrj_auth_api_keys TO smoke_operator""")
+    connection.execute("""GRANT SELECT, INSERT, UPDATE (max_units)
+        ON tera_rrj.tera_rrj_usage_quotas TO smoke_operator""")
+    connection.execute("""GRANT INSERT (operation, tenant_id, target_id, change_ref, previous_limit, new_limit)
+        ON tera_rrj.tera_rrj_operator_audit TO smoke_operator""")
     connection.execute(sql.SQL("CREATE ROLE smoke_runtime LOGIN PASSWORD {}").format(
         sql.Literal(os.environ["SMOKE_DB_PASSWORD"])))
     connection.execute("GRANT USAGE ON SCHEMA tera_rrj TO smoke_runtime")
@@ -91,6 +82,18 @@ with connection:
     connection.execute("GRANT SELECT, INSERT ON tera_rrj.tera_rrj_usage_ledger TO smoke_runtime")
     connection.execute("GRANT SELECT, INSERT, UPDATE ON tera_rrj.tera_rrj_feature_state TO smoke_runtime")
 PY
+export TERA_RRJ_OPERATOR_DATABASE_URL="postgresql://smoke_operator:$SMOKE_OPERATOR_DB_PASSWORD@localhost:${pg_addr##*:}/postgres"
+for tenant in smoke console; do
+    python scripts/db/manage_tenant.py set-quota --tenant "$tenant" --units 1 --reference CI-BOOTSTRAP
+done
+register_key() {
+    python scripts/db/manage_tenant.py register-key --tenant "$1" --key-id "$2" \
+        --actor "$2" --role "$3" --key-file "$work/$2" --reference CI-BOOTSTRAP
+}
+register_key smoke smoke-key operator
+register_key console console-operator operator
+register_key console console-viewer viewer
+register_key other console-other operator
 # Match the non-root runtime group without making the key globally readable.
 mkdir "$work/keyring"
 python - "$work/keyring/keyring.json" <<'PY'
@@ -198,6 +201,39 @@ PY
 
 
 python scripts/db/test_runtime_console.py
+
+python scripts/db/manage_tenant.py revoke-key --tenant console --key-id console-viewer --reference CI-REVOKE
+python scripts/db/manage_tenant.py revoke-key --tenant console --key-id console-viewer --reference CI-REVOKE
+python - <<'PY'
+import os
+import urllib.error
+import urllib.request
+
+import psycopg
+
+from scripts.db.manage_tenant import connect_verified
+
+request = urllib.request.Request(os.environ["SMOKE_HTTP"] + "/api/v1/usage",
+                                 headers={"X-API-Key": os.environ["CONSOLE_VIEWER_KEY"]})
+try:
+    with urllib.request.urlopen(request, timeout=4):
+        raise AssertionError("The revoked key still authenticates")
+except urllib.error.HTTPError as error:
+    assert error.code == 401, error.code
+with connect_verified(os.environ["TERA_RRJ_OPERATOR_DATABASE_URL"]) as connection:
+    try:
+        connection.execute("DELETE FROM tera_rrj.tera_rrj_operator_audit")
+        raise AssertionError("The operator role can delete audit rows")
+    except psycopg.errors.InsufficientPrivilege:
+        pass
+with psycopg.connect(os.environ["TERA_RRJ_DATABASE_URL"], connect_timeout=4) as connection:
+    count, login = connection.execute("""SELECT count(*), min(operator_login)
+        FROM tera_rrj.tera_rrj_operator_audit WHERE operation = 'revoke-key'
+        AND tenant_id = 'console' AND target_id = 'console-viewer'""").fetchone()
+    assert (count, login) == (1, "smoke_operator"), (count, login)
+print("Tenant operator CLI passed: verified TLS, restricted grants, live revocation and single audit entry.")
+PY
+
 
 docker stop -t 10 "$postgres" >/dev/null
 code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$SMOKE_HTTP/readyz")

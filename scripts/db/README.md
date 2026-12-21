@@ -53,8 +53,8 @@ commit, inspect the target before retrying rather than assuming rollback.
 
 ## Runtime write quotas
 
-Before enabling the HTTP runtime, configure an explicit `max_units` row in
-`tera_rrj.tera_rrj_usage_quotas` for each tenant allowed to create jobs.
+Before enabling the HTTP runtime, set a quota for each tenant allowed to
+create jobs via the operator command below.
 A new `POST /api/v1/features/{feature}/state` admits a job and charges one
 server-defined unit in the same transaction. A missing or exhausted quota
 returns `429 QUOTA_EXCEEDED` and leaves neither state nor a charge. The
@@ -64,12 +64,55 @@ updates are not billed by this foundation endpoint, and deletion does not
 refund usage. This endpoint admits a state record; it does not execute a
 domain engine or set that engine's pricing.
 
-Keep quota changes under an operator role; the runtime needs read access to
-the quota table, not write access. If an operator changes a ceiling while
-the runtime is serving traffic, acquire the same transaction-scoped lock
-before writing: `pg_advisory_xact_lock(721836, hashtext(tenant_id))`, where
-`tenant_id` is the tenant parameter. Hold the lock through commit. A lower
-ceiling never deletes or rewrites charges already committed.
+Quota changes use the same tenant transaction lock as admission. A lower
+ceiling never deletes or rewrites charges already committed. Set the
+ceiling to zero to stop new writes while keeping reads available.
+
+## Tenant operator commands
+
+Run the migrations first. Ask the database administrator to provision a
+separate named operator login (one per accountable operator), then grant
+it only these rights. Replace `rrj_operator` with that role:
+
+```sql
+GRANT USAGE ON SCHEMA tera_rrj TO rrj_operator;
+GRANT SELECT, INSERT, UPDATE (revoked_at_ms, updated_at_ms)
+    ON tera_rrj.tera_rrj_auth_api_keys TO rrj_operator;
+GRANT SELECT, INSERT, UPDATE (max_units)
+    ON tera_rrj.tera_rrj_usage_quotas TO rrj_operator;
+GRANT INSERT (operation, tenant_id, target_id, change_ref, previous_limit, new_limit)
+    ON tera_rrj.tera_rrj_operator_audit TO rrj_operator;
+```
+
+This is a trusted cross-tenant infrastructure login, not a tenant-facing
+role. Keep it off the runtime host and do not grant ownership or inherited
+database administrator privileges. Run commands from a trusted operator
+host, with `TERA_RRJ_OPERATOR_DATABASE_URL` and `PGSSLROOTCERT` supplied by
+the deployment secret store. The command always requires hostname-verified
+TLS regardless of the connection string's SSL mode.
+
+```sh
+python scripts/db/manage_tenant.py generate-key --key-file /protected/acme-ingest.key
+python scripts/db/manage_tenant.py register-key --tenant acme --key-id ingest-v1 \
+  --actor ingest --role operator --key-file /protected/acme-ingest.key --reference OPS-123
+python scripts/db/manage_tenant.py set-quota --tenant acme --units 100 --reference OPS-123
+python scripts/db/manage_tenant.py revoke-key --tenant acme --key-id ingest-v1 --reference OPS-124
+```
+
+Use the generator (or a secret manager producing the same token format);
+format validation cannot establish entropy. It writes a new 0600 file
+rather than emitting a credential to stdout. Move the key to the tenant's
+approved secret store, then remove the staging copy. For rotation, issue
+and test a new ID and key before revoking the old one. Registration retries
+with identical active metadata, repeat revocations, and unchanged quotas
+are no-ops. Revoked IDs are not reactivated by this command. Operators
+cannot read or delete the audit table with these grants. A separate audit
+reader can inspect the database login, operation, tenant, target, change
+reference and quota change. Changes and their audit insertion commit
+together when made through the command; this is not a substitute for
+database-level auditing of direct statements by privileged logins.
+Never put credentials or sensitive free text in identifiers or reference
+fields.
 
 ## Deploying the opt-in HTTP service
 
