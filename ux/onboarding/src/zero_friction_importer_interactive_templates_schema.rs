@@ -11,7 +11,9 @@ pub const ROUTE_ALIAS: &str = "/api/v2/tera_rrj/zero-friction-importer-interacti
 pub const EVENT_TYPE: &str = "com.signet.r34.zero_friction_importer_interactive_templates.v1";
 pub const SCHEMA_VERSION_V2: &str = "2.0";
 
+pub const STARTER_DEMO_SOURCE: &str = "starter_demo";
 pub const IMPORT_SOURCE_ALLOWLIST: &[&str] = &[
+    STARTER_DEMO_SOURCE,
     "pdf_upload",
     "google_drive",
     "s3_bucket",
@@ -68,11 +70,11 @@ impl OnboardingStage {
         }
     }
 
-    /// Validates that transitioning from `self` to `next` moves strictly forward.
+    /// Requires the next milestone; clients cannot skip a prerequisite.
     pub fn validate_transition(self, next: Self) -> Result<(), OnboardingError> {
-        if next.rank() <= self.rank() {
+        if next.rank() != self.rank() + 1 {
             return Err(KernelError::Validation(format!(
-                "invalid onboarding stage transition '{}' -> '{}': only forward progression is permitted",
+                "invalid onboarding stage transition '{}' -> '{}': only the next stage is permitted",
                 self.as_str(),
                 next.as_str()
             )));
@@ -102,6 +104,31 @@ pub struct OnboardingUpdateRequest {
     pub completed_steps: Vec<String>,
 }
 
+/// Synthetic preview parsed from the single bundled starter document for this template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StarterPreview {
+    pub template_id: String,
+    pub title: String,
+    pub fields: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StarterImportReceipt {
+    pub pack: String,
+    pub document_count: u32,
+    pub preview: StarterPreview,
+}
+
+/// Select the bundled (synthetic) fixture. No connector network or user files are involved.
+pub fn starter_template(template_id: &str) -> Result<StarterPreview, OnboardingError> {
+    let catalog: Vec<StarterPreview> =
+        serde_json::from_str(include_str!("../assets/starter_templates.v1.json"))?;
+    catalog
+        .into_iter()
+        .find(|item| item.template_id == template_id)
+        .ok_or_else(|| KernelError::Validation("Unknown starter template".into()))
+}
+
 /// Persisted domain record stored inside the WAL repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnboardingRecord {
@@ -119,6 +146,8 @@ pub struct OnboardingRecord {
     pub lcp_target_ms: u32,
     pub degraded_fallback: bool,
     pub offline_template_pack: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starter_import: Option<StarterImportReceipt>,
     pub execution_plan: Vec<String>,
     pub audit_checksum: String,
     pub transitions: Vec<AuditTransition>,
@@ -143,6 +172,8 @@ pub struct OnboardingResponse {
     pub lcp_target_ms: u32,
     pub degraded_fallback: bool,
     pub offline_template_pack: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starter_import: Option<StarterImportReceipt>,
     pub execution_plan: Vec<String>,
     pub audit_checksum: String,
     pub transitions: Vec<AuditTransition>,
@@ -167,6 +198,7 @@ impl From<OnboardingRecord> for OnboardingResponse {
             lcp_target_ms: rec.lcp_target_ms,
             degraded_fallback: rec.degraded_fallback,
             offline_template_pack: rec.offline_template_pack,
+            starter_import: rec.starter_import,
             execution_plan: rec.execution_plan,
             audit_checksum: rec.audit_checksum,
             transitions: rec.transitions,
@@ -222,6 +254,11 @@ pub fn validate_request(req: &OnboardingRequest) -> Result<(), OnboardingError> 
             req.sample_doc_count, MIN_SAMPLE_DOC_COUNT, MAX_SAMPLE_DOC_COUNT
         )));
     }
+    if req.import_source == STARTER_DEMO_SOURCE && req.sample_doc_count != 1 {
+        return Err(KernelError::Validation(
+            "starter_demo imports exactly one bundled document".into(),
+        ));
+    }
     if req.lcp_target_ms == 0 || req.lcp_target_ms > MAX_LCP_TARGET_MS {
         return Err(KernelError::Validation(format!(
             "lcp_target_ms {} must be within 1..={MAX_LCP_TARGET_MS}",
@@ -237,6 +274,11 @@ pub fn validate_update_request(
     req: &OnboardingUpdateRequest,
 ) -> Result<(), OnboardingError> {
     current_stage.validate_transition(req.next_stage)?;
+    if req.completed_steps.len() > 32 {
+        return Err(KernelError::Validation(
+            "Too many reported client steps".into(),
+        ));
+    }
     for step in &req.completed_steps {
         let trimmed = step.trim();
         if trimmed.is_empty()

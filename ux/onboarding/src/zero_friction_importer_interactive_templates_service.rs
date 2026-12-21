@@ -4,7 +4,8 @@
 use crate::zero_friction_importer_interactive_templates_schema::{
     EVENT_TYPE, FEATURE_ID, OFFLINE_STARTER_TEMPLATE_PACK, OnboardingError, OnboardingRecord,
     OnboardingRequest, OnboardingResponse, OnboardingStage, OnboardingUpdateRequest, ROUTE_SHORT,
-    compute_template_checksum, validate_request, validate_update_request,
+    STARTER_DEMO_SOURCE, StarterImportReceipt, compute_template_checksum, starter_template,
+    validate_request, validate_update_request,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -112,6 +113,7 @@ impl OnboardingService {
             lcp_target_ms: req.lcp_target_ms,
             degraded_fallback: degraded,
             offline_template_pack,
+            starter_import: None,
             execution_plan,
             audit_checksum: chain.head().to_string(),
             transitions: chain.transitions().to_vec(),
@@ -192,17 +194,80 @@ impl OnboardingService {
         id: &str,
         req: OnboardingUpdateRequest,
     ) -> Result<OnboardingResponse, OnboardingError> {
+        self.advance(tenant_id, id, req, false)
+    }
+
+    /// Import the bundled starter preview, not user-supplied files or an external connector.
+    pub fn import_starter(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        expected_version: u64,
+    ) -> Result<OnboardingResponse, OnboardingError> {
+        self.advance(
+            tenant_id,
+            id,
+            OnboardingUpdateRequest {
+                expected_version,
+                next_stage: OnboardingStage::FirstImportVerified,
+                completed_steps: Vec::new(),
+            },
+            true,
+        )
+    }
+
+    fn advance(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        req: OnboardingUpdateRequest,
+        import_starter: bool,
+    ) -> Result<OnboardingResponse, OnboardingError> {
         let start = Instant::now();
         let ts = now_ms();
         self.resilience.check_rate_limit(tenant_id, ts)?;
         let existing = self.get(tenant_id, id)?;
+        if existing.version != req.expected_version {
+            return Err(KernelError::VersionConflict {
+                expected: req.expected_version,
+                actual: existing.version,
+            });
+        }
         validate_update_request(existing.stage, &req)?;
+        let starter_import = match req.next_stage {
+            OnboardingStage::FirstImportVerified => {
+                if !import_starter || existing.import_source != STARTER_DEMO_SOURCE {
+                    return Err(KernelError::Validation(
+                        "First import requires a server-verified import receipt".into(),
+                    ));
+                }
+                Some(StarterImportReceipt {
+                    pack: OFFLINE_STARTER_TEMPLATE_PACK.into(),
+                    document_count: 1,
+                    preview: starter_template(&existing.template_id)?,
+                })
+            }
+            OnboardingStage::Completed if existing.starter_import.is_none() => {
+                return Err(KernelError::Validation(
+                    "A verified import receipt is required to complete onboarding".into(),
+                ));
+            }
+            _ => existing.starter_import,
+        };
 
-        let mut completed_steps = existing.completed_steps;
-        for step in req.completed_steps {
-            let trimmed = step.trim().to_string();
-            if !completed_steps.contains(&trimmed) {
-                completed_steps.push(trimmed);
+        // Client step strings are accepted for wire compatibility, never as audit evidence.
+        let mut completed_steps = vec!["workspace_initialized".to_string()];
+        for (stage, label) in [
+            (OnboardingStage::SourceConnected, "source_selected"),
+            (OnboardingStage::TemplateSelected, "template_selected"),
+            (
+                OnboardingStage::FirstImportVerified,
+                "starter_import_verified",
+            ),
+            (OnboardingStage::Completed, "onboarding_completed"),
+        ] {
+            if req.next_stage >= stage {
+                completed_steps.push(label.into());
             }
         }
 
@@ -248,6 +313,7 @@ impl OnboardingService {
             lcp_target_ms: existing.lcp_target_ms,
             degraded_fallback: existing.degraded_fallback,
             offline_template_pack: existing.offline_template_pack,
+            starter_import,
             execution_plan: existing.execution_plan,
             audit_checksum: new_checksum.clone(),
             transitions,

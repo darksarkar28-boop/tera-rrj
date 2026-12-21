@@ -57,6 +57,15 @@ impl OnboardingAdapter {
         self.service.update(tenant_id, id, req)
     }
 
+    pub fn import_starter(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        expected_version: u64,
+    ) -> Result<OnboardingResponse, OnboardingError> {
+        self.service.import_starter(tenant_id, id, expected_version)
+    }
+
     pub fn soft_delete(
         &self,
         tenant_id: &str,
@@ -133,16 +142,19 @@ mod tests {
     #[test]
     fn valid_onboarding_flow_and_progressive_stage_advancement() {
         let h = make_harness(50.0);
+        let mut demo = sample_request(Some("onb-1"));
+        demo.import_source = "starter_demo".into();
+        demo.sample_doc_count = 1;
         let (created, replay) = h
             .adapter
-            .create("tenant-alpha", "idem-flow-1", sample_request(Some("onb-1")))
+            .create("tenant-alpha", "idem-flow-1", demo)
             .unwrap();
         assert!(!replay);
         assert_eq!(created.stage, OnboardingStage::Welcome);
         assert_eq!(created.version, 1);
         assert_eq!(
             created.template_checksum,
-            compute_template_checksum("acme-finance", "pdf_upload", "invoice_ap", 25, 850, None)
+            compute_template_checksum("acme-finance", "starter_demo", "invoice_ap", 1, 850, None)
         );
         assert!(verify_audit_chain(&created.transitions));
 
@@ -175,7 +187,11 @@ mod tests {
             .unwrap();
         assert_eq!(s3.stage, OnboardingStage::TemplateSelected);
 
-        let s4 = h
+        assert_eq!(
+            s2.completed_steps,
+            ["workspace_initialized", "source_selected"]
+        );
+        let fake = h
             .adapter
             .update(
                 "tenant-alpha",
@@ -186,8 +202,31 @@ mod tests {
                     completed_steps: vec!["sample_batch_verified".into()],
                 },
             )
+            .unwrap_err();
+        assert_eq!(fake.status_code(), 400);
+        assert_eq!(
+            h.adapter
+                .import_starter("tenant-beta", "onb-1", 3)
+                .unwrap_err()
+                .status_code(),
+            404
+        );
+        h.resilience.set_tenant_degraded("tenant-alpha", true);
+        let s4 = h
+            .adapter
+            .import_starter("tenant-alpha", "onb-1", 3)
             .unwrap();
         assert_eq!(s4.stage, OnboardingStage::FirstImportVerified);
+        let receipt = s4.starter_import.unwrap();
+        assert_eq!(receipt.document_count, 1);
+        assert_eq!(receipt.preview.fields["invoice_number"], "DEMO-1042");
+        assert_eq!(
+            h.adapter
+                .import_starter("tenant-alpha", "onb-1", 3)
+                .unwrap_err()
+                .status_code(),
+            409
+        );
 
         let s5 = h
             .adapter
@@ -203,6 +242,22 @@ mod tests {
             .unwrap();
         assert_eq!(s5.stage, OnboardingStage::Completed);
         assert_eq!(s5.version, 5);
+        let reopened = OnboardingAdapter::open(
+            h.dir.path(),
+            Arc::clone(&h.ledger),
+            Arc::clone(&h.resilience),
+            Arc::clone(&h.otel),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened
+                .get("tenant-alpha", "onb-1")
+                .unwrap()
+                .starter_import,
+            Some(receipt)
+        );
+        assert_eq!(h.ledger.tenant_total_units("tenant-alpha"), 1);
+
         assert!(verify_audit_chain(&s5.transitions));
         assert_eq!(h.adapter.list("tenant-alpha").len(), 1);
         assert!(h.adapter.list("tenant-beta").is_empty());
@@ -270,14 +325,29 @@ mod tests {
             .create("tenant-alpha", "idem-stage", sample_request(Some("onb-s")))
             .unwrap();
 
+        assert_eq!(
+            h.adapter
+                .update(
+                    "tenant-alpha",
+                    "onb-s",
+                    OnboardingUpdateRequest {
+                        expected_version: 1,
+                        next_stage: OnboardingStage::Completed,
+                        completed_steps: vec![],
+                    }
+                )
+                .unwrap_err()
+                .status_code(),
+            400
+        );
         h.adapter
             .update(
                 "tenant-alpha",
                 "onb-s",
                 OnboardingUpdateRequest {
                     expected_version: 1,
-                    next_stage: OnboardingStage::Completed,
-                    completed_steps: vec!["fast_track_complete".into()],
+                    next_stage: OnboardingStage::SourceConnected,
+                    completed_steps: vec![],
                 },
             )
             .unwrap();
@@ -303,12 +373,67 @@ mod tests {
                 "onb-s",
                 OnboardingUpdateRequest {
                     expected_version: 2,
-                    next_stage: OnboardingStage::Completed,
+                    next_stage: OnboardingStage::SourceConnected,
                     completed_steps: vec![],
                 },
             )
             .unwrap_err();
         assert_eq!(same_stage.status_code(), 400);
+    }
+
+    #[test]
+    fn bundled_import_cannot_certify_external_pdf_upload() {
+        let h = make_harness(50.0);
+        h.adapter
+            .create(
+                "tenant-alpha",
+                "idem-private-pdf",
+                sample_request(Some("private-pdf")),
+            )
+            .unwrap();
+        for (expected_version, next_stage) in [
+            (1, OnboardingStage::SourceConnected),
+            (2, OnboardingStage::TemplateSelected),
+        ] {
+            h.adapter
+                .update(
+                    "tenant-alpha",
+                    "private-pdf",
+                    OnboardingUpdateRequest {
+                        expected_version,
+                        next_stage,
+                        completed_steps: vec![],
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            h.adapter
+                .import_starter("tenant-alpha", "private-pdf", 3)
+                .unwrap_err()
+                .status_code(),
+            400
+        );
+        assert!(
+            h.adapter
+                .get("tenant-alpha", "private-pdf")
+                .unwrap()
+                .starter_import
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn all_allowed_templates_have_nonempty_synthetic_previews() {
+        use crate::zero_friction_importer_interactive_templates_schema::{
+            TEMPLATE_ID_ALLOWLIST, starter_template,
+        };
+        for id in TEMPLATE_ID_ALLOWLIST {
+            let preview = starter_template(id).unwrap();
+            assert_eq!(preview.template_id, *id);
+            assert!(!preview.title.is_empty() && !preview.fields.is_empty());
+        }
+        assert!(starter_template("unknown").is_err());
     }
 
     #[test]
