@@ -38,3 +38,22 @@ No feature in Issue #1 (`R34-F01..R34-F40`) or Issue #2 (`R34-F41..R34-F80`) is 
 - **NEVER** write `Closes #1`, `Fixes #1`, `Resolves #1`, `Closes #2`, `Fixes #2`, or `Resolves #2` in commits or PR descriptions.
 - **ALWAYS** reference master tracker issues using `Part of #1 (<FEATURE_IDs>)` or `Part of #2 (<FEATURE_IDs>)`.
 - Keep incomplete PRs in **Draft** until all 4 layers and all CI checks are 100% green.
+
+## 4. Stacked PR checks
+
+The Verification Gate requires four green jobs: policy, technical checks,
+PostgreSQL integration, and the runtime container. Technical checks still
+run when the PR checklist is incomplete; their success never overrides a
+red policy gate. On pull requests the technical job also finds standalone
+feature crates in the base-to-head diff, checks formatting and Clippy, runs
+the crates' Rust tests, and runs the changed feature contract suites. Each
+suite must execute at least one passing test with no skips or failures.
+
+A `feat/r34-fNN-*` branch must include its standalone crate and
+`scripts/ci/test_r34_fNN_contract.py` in the PR diff. These checks let each
+feature keep its own manifest without conflicting edits to the root
+workspace. A crate with a checked-in lockfile is tested with `--locked`;
+otherwise the output explicitly reports that dependencies were resolved at
+runtime. An isolated package/contract pass is not evidence of live routes,
+real providers, production storage, or the UI. Feature branches need this
+foundation workflow in their branch ancestry before receiving the check.
