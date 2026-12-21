@@ -176,6 +176,12 @@ impl E2eeVaultService {
         });
 
         let mut out: E2eeVaultRecord = serde_json::from_str(&record.payload_json)?;
+        if out.revoked {
+            return Err(E2eeVaultError::NotFound(format!(
+                "E2EE vault '{}' not found",
+                record.id
+            )));
+        }
         out.version = record.version;
         out.status = record.status;
         out.audit_checksum = record.audit_checksum;
@@ -188,6 +194,17 @@ impl E2eeVaultService {
     /// In per-tenant degraded mode, verified ciphertext reads remain allowed and
     /// return `degraded_mode: true`.
     pub fn get(&self, tenant_id: &str, id: &str) -> Result<E2eeVaultResponse, E2eeVaultError> {
+        let vault = self.load_record(tenant_id, id)?;
+        if vault.revoked {
+            return Err(E2eeVaultError::NotFound(format!(
+                "E2EE vault '{id}' not found"
+            )));
+        }
+        Ok(vault.into())
+    }
+
+    // Audit callers can read transition metadata without reopening the ciphertext path.
+    fn load_record(&self, tenant_id: &str, id: &str) -> Result<E2eeVaultRecord, E2eeVaultError> {
         let ts = now_ms();
         let rec = self
             .repo
@@ -203,7 +220,7 @@ impl E2eeVaultService {
         {
             vault.degraded_mode = true;
         }
-        Ok(E2eeVaultResponse::from(vault))
+        Ok(vault)
     }
 
     /// Reads a ciphertext vault envelope and verifies its AAD BLAKE3 digest in constant time
@@ -234,6 +251,9 @@ impl E2eeVaultService {
             .into_iter()
             .filter_map(|rec| {
                 let mut vault: E2eeVaultRecord = serde_json::from_str(&rec.payload_json).ok()?;
+                if vault.revoked {
+                    return None;
+                }
                 vault.version = rec.version;
                 vault.status = rec.status;
                 vault.audit_checksum = rec.audit_checksum;
@@ -266,6 +286,11 @@ impl E2eeVaultService {
             .get_for_tenant(tenant_id, id)
             .ok_or_else(|| E2eeVaultError::NotFound(format!("E2EE vault '{id}' not found")))?;
         let existing: E2eeVaultRecord = serde_json::from_str(&existing_rec.payload_json)?;
+        if existing.revoked {
+            return Err(E2eeVaultError::NotFound(format!(
+                "E2EE vault '{id}' not found"
+            )));
+        }
 
         if req.key_epoch < existing.key_epoch {
             return Err(E2eeVaultError::Validation(format!(
@@ -323,9 +348,21 @@ impl E2eeVaultService {
             cipher_suite: existing.cipher_suite,
             key_wrap_alg: existing.key_wrap_alg,
             key_epoch: req.key_epoch,
-            client_ciphertext_hex: existing.client_ciphertext_hex,
-            nonce_hex: existing.nonce_hex,
-            aad_blake3_hex: existing.aad_blake3_hex,
+            client_ciphertext_hex: if revoked {
+                String::new()
+            } else {
+                existing.client_ciphertext_hex
+            },
+            nonce_hex: if revoked {
+                String::new()
+            } else {
+                existing.nonce_hex
+            },
+            aad_blake3_hex: if revoked {
+                String::new()
+            } else {
+                existing.aad_blake3_hex
+            },
             ciphertext_blake3: existing.ciphertext_blake3,
             zero_knowledge_enforced: true,
             rebac_relation: new_rebac_relation,
@@ -379,7 +416,9 @@ impl E2eeVaultService {
         self.resilience.check_rate_limit(tenant_id, ts)?;
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
-        let deleted = self.repo.soft_delete(tenant_id, id)?;
+        let mut deleted = self.repo.soft_delete(tenant_id, id)?;
+        // This is response redaction, not deletion from historical WAL frames.
+        deleted.payload_json.clear();
 
         self.otel.push(OtelEvent {
             feature_id: FEATURE_ID.to_string(),
@@ -400,7 +439,7 @@ impl E2eeVaultService {
         tenant_id: &str,
         id: &str,
     ) -> Result<Vec<CloudEventEnvelope>, E2eeVaultError> {
-        let resp = self.get(tenant_id, id)?;
+        let resp = self.load_record(tenant_id, id)?;
         Ok(resp
             .transitions
             .iter()

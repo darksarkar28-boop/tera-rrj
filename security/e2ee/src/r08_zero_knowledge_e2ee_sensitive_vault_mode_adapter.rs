@@ -402,6 +402,86 @@ mod tests {
     }
 
     #[test]
+    fn revocation_blocks_ciphertext_and_cannot_be_undone_after_wal_reopen() {
+        let h = make_harness(50.0);
+        let req = valid_request(Some("e2ee-revoke"));
+        h.adapter
+            .create("tenant-alpha", "idem-revoke", req.clone())
+            .expect("create");
+        let revoke = E2eeVaultUpdateRequest {
+            expected_version: 1,
+            key_epoch: 1,
+            rebac_relation: None,
+            revoke_vault: Some(true),
+        };
+        let revoked = h
+            .adapter
+            .update("tenant-alpha", "e2ee-revoke", revoke)
+            .expect("revoke");
+        assert!(revoked.client_ciphertext_hex.is_empty());
+        assert!(revoked.nonce_hex.is_empty());
+        assert!(revoked.aad_blake3_hex.is_empty());
+
+        let reloaded = E2eeVaultAdapter::open(
+            h.dir.path(),
+            Arc::clone(&h.ledger),
+            Arc::clone(&h.resilience),
+            Arc::clone(&h.otel),
+        )
+        .expect("reopen");
+        assert_eq!(
+            reloaded
+                .get("tenant-alpha", "e2ee-revoke")
+                .unwrap_err()
+                .status_code(),
+            404
+        );
+        assert_eq!(
+            reloaded
+                .get_verified("tenant-alpha", "e2ee-revoke", &req.aad_blake3_hex)
+                .unwrap_err()
+                .status_code(),
+            404
+        );
+        assert!(reloaded.list("tenant-alpha").is_empty());
+        assert_eq!(
+            reloaded
+                .create("tenant-alpha", "idem-revoke", req)
+                .unwrap_err()
+                .status_code(),
+            404
+        );
+        let unrevocation = E2eeVaultUpdateRequest {
+            expected_version: 2,
+            key_epoch: 1,
+            rebac_relation: None,
+            revoke_vault: Some(false),
+        };
+        assert_eq!(
+            reloaded
+                .update("tenant-alpha", "e2ee-revoke", unrevocation)
+                .unwrap_err()
+                .status_code(),
+            404
+        );
+        let audit = reloaded
+            .build_sse_events("tenant-alpha", "e2ee-revoke")
+            .expect("audit");
+        assert_eq!(audit.last().unwrap().data["to_status"], "REVOKED");
+        assert!(
+            audit
+                .iter()
+                .all(|event| event.data.get("client_ciphertext_hex").is_none())
+        );
+        assert!(
+            reloaded
+                .build_sse_events("tenant-beta", "e2ee-revoke")
+                .is_err()
+        );
+        assert_eq!(h.ledger.tenant_total_units("tenant-alpha"), 1);
+    }
+
+    #[test]
     fn enforces_per_tenant_fail_closed_degraded_mode_and_429_rate_limit() {
         let h = make_harness(2.0);
         let req_a = valid_request(Some("e2ee-deg-a"));
@@ -480,6 +560,7 @@ mod tests {
             .soft_delete("tenant-alpha", "e2ee-del-1")
             .expect("soft delete");
         assert!(deleted.deleted_at_ms.is_some());
+        assert!(deleted.payload_json.is_empty());
         assert_eq!(h.ledger.tenant_total_units("tenant-alpha"), 1);
         assert_eq!(
             h.adapter

@@ -106,7 +106,12 @@ pub struct E2eeVaultResponse {
 }
 
 impl From<E2eeVaultRecord> for E2eeVaultResponse {
-    fn from(rec: E2eeVaultRecord) -> Self {
+    fn from(mut rec: E2eeVaultRecord) -> Self {
+        if rec.revoked {
+            rec.client_ciphertext_hex.clear();
+            rec.nonce_hex.clear();
+            rec.aad_blake3_hex.clear();
+        }
         Self {
             id: rec.id,
             tenant_id: rec.tenant_id,
