@@ -9,11 +9,14 @@ description = "Feature R34-F33: Full i18n, RTL & Regional Compliance Pack with I
 [dependencies]
 blake3 = "1"
 hex = "0.4"
+fluent-bundle = "0.16"
+unic-langid = "0.9"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 tera-rrj-kernel = { path = "../../core/kernel" }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+flate2 = "1"
 
 [workspace]

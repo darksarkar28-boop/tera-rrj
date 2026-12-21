@@ -1,5 +1,6 @@
 //! Feature `R34-F33`: Full i18n, RTL & Regional Compliance Pack (`ux/i18n`).
 
+pub mod catalog;
 pub mod full_i18n_rtl_regional_compliance_pack_adapter;
 pub mod full_i18n_rtl_regional_compliance_pack_schema;
 pub mod full_i18n_rtl_regional_compliance_pack_service;
