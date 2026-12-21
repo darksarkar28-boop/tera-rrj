@@ -1,8 +1,9 @@
 //! Feature `R34-F44`: Complex Multi-Page Merged-Cell Table Rebuilder (`ocr/table-rebuilder`).
 //!
-//! Stitches multi-page tables (including borderless and merged-cell layouts) into
-//! `markdown`, `html`, or `csv` under zero-retention streaming, verifies `TEDS > 0.975` SLA,
-//! and falls back to `single_page_chunk_fallback` when the tenant is degraded or circuit-open.
+//! The standalone stitcher consumes structured page fragments without persistence.
+//! The legacy WAL service models request metadata; it is not OCR or fidelity evidence.
+
+pub mod stitch;
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
