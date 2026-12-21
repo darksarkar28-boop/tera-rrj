@@ -8,9 +8,10 @@ suffix=$(openssl rand -hex 8)
 network="rrj-net-$suffix"
 postgres="rrj-db-$suffix"
 runtime="rrj-app-$suffix"
+runtime_disabled="rrj-no-console-$suffix"
 image="rrj-ci:$suffix"
 cleanup() {
-    docker rm -fv "$runtime" "$postgres" >/dev/null 2>&1 || true
+    docker rm -fv "$runtime" "$runtime_disabled" "$postgres" >/dev/null 2>&1 || true
     docker network rm "$network" >/dev/null 2>&1 || true
     docker image rm "$image" >/dev/null 2>&1 || true
     rm -rf "$work"
@@ -216,3 +217,25 @@ test "$code" = 204
 docker stop -t 10 "$runtime" >/dev/null
 test "$(docker inspect -f '{{.State.ExitCode}}' "$runtime")" = 0
 echo "Readiness failed closed during storage outage, recovered without an app restart, and exited cleanly on SIGTERM."
+
+
+# A default deployment must not serve the console or its scripts.
+grep -v '^TERA_RRJ_ENABLE_CONSOLE=' "$work/runtime.env" >"$work/runtime-disabled.env"
+docker run -d --name "$runtime_disabled" --network "$network" -p 127.0.0.1::8080 \
+    --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+    -v "$work/server.crt:/tls/ca.crt:ro" -v "$work/keyring:/keys:ro" \
+    --env-file "$work/runtime-disabled.env" "$image" >/dev/null
+disabled_http="http://$(docker port "$runtime_disabled" 8080/tcp)"
+for _ in {1..30}; do
+    code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$disabled_http/readyz" || true)
+    if [[ "$code" = 204 ]]; then
+        break
+    fi
+    sleep 1
+done
+test "$code" = 204
+for asset in /console /console/app.js /console/style.css; do
+    code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$disabled_http$asset")
+    test "$code" = 404
+done
+echo "Default image configuration serves no console page or assets."

@@ -98,7 +98,8 @@ jobs:
 
   runtime-image:
     name: tera-rrj Runtime container
-    runs-on: ubuntu-latest
+    # The pinned Playwright browser bundle supports Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
