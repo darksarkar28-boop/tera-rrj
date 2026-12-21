@@ -1,9 +1,9 @@
 //! Feature `R34-F40`: Final Platform Integration (`P2: Signet Document Cloud`, `packages/platform-adapter`).
 //!
-//! Wires `contracts.platform.sdk.p1_p8.v1` (`@signet/r34-pdfocr-sdk`), OIDC/ReBAC `zed_token`
-//! propagation, participating repository workflow hops (`R01`, `R33`, `R34`, `R35`, `R43`, `R24`),
-//! `<25ms` SDK/event hop overhead SLA, and `<500ms` circuit-breaker fallback to 100% standalone
-//! local mode when sibling platform services are unavailable.
+//! Binding metadata and a separate read-only fallback guard. This crate does
+//! not mount the production SDK, transport, tenant authorization, or SDK events.
+
+pub mod fallback_guard;
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
