@@ -9,11 +9,16 @@ description = "Feature R34-F35: Self-Optimizing Autonomous Domain Agent v2 with 
 [dependencies]
 blake3 = "1"
 hex = "0.4"
+unicode-segmentation = "1.12"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 tera-rrj-kernel = { path = "../../core/kernel" }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[[bin]]
+name = "run-document-plan"
+path = "src/run_document_plan_main.rs"
 
 [workspace]

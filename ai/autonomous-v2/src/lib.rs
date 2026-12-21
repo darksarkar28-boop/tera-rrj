@@ -1,5 +1,6 @@
 //! Feature `R34-F35`: Self-Optimizing Autonomous Domain Agent v2 (`Core-Unique`, `ai/autonomous-v2`).
 
+pub mod local_document_plan;
 pub mod self_optimizing_autonomous_domain_agent_v2_adapter;
 pub mod self_optimizing_autonomous_domain_agent_v2_schema;
 pub mod self_optimizing_autonomous_domain_agent_v2_service;
