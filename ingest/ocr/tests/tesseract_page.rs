@@ -29,23 +29,6 @@ fn invalid_and_excessive_dimensions_are_rejected_before_spawn() {
     );
 }
 
-#[test]
-fn extracts_real_words_and_normalized_bounds() {
-    let binary =
-        std::env::var("TEST_TESSERACT_BIN").unwrap_or_else(|_| "/usr/bin/tesseract".into());
-    let engine = TesseractPage::new(binary, Duration::from_secs(5)).unwrap();
-    let output = engine.extract_png(&page()).unwrap();
-    assert_eq!((output.width, output.height), (420, 90));
-    let words: Vec<_> = output.words.iter().map(|word| word.text.as_str()).collect();
-    assert_eq!(words, ["SAMPLE", "PAGE"]);
-    for word in output.words {
-        let [left, top, right, bottom] = word.bounds;
-        assert!(0.0 <= left && left < right && right <= 1.0);
-        assert!(0.0 <= top && top < bottom && bottom <= 1.0);
-        assert!(word.confidence > 0.5 && word.confidence <= 1.0);
-    }
-}
-
 #[cfg(unix)]
 #[test]
 fn stops_and_reaps_a_timed_out_engine() {

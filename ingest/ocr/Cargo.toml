@@ -15,4 +15,11 @@ tera-rrj-kernel = { path = "../../core/kernel" }
 
 tempfile = "3.27.0"
 
+[features]
+live-tesseract-test = []
+
+[[test]]
+name = "tesseract_live"
+required-features = ["live-tesseract-test"]
+
 [workspace]

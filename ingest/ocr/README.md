@@ -11,9 +11,11 @@ Run the live-engine fixture explicitly on a host with the English model:
 
 ```sh
 TEST_TESSERACT_BIN=/usr/bin/tesseract cargo test --locked \
-  --manifest-path ingest/ocr/Cargo.toml --test tesseract_page -- --nocapture
+  --manifest-path ingest/ocr/Cargo.toml --features live-tesseract-test --test tesseract_live
 ```
 
-The fixture contains only synthetic text. This helper does not expose the
+The fixture contains only synthetic text. The dedicated OCR CI job installs
+Tesseract and runs this test explicitly; the dependency-free runner checks
+input limits and timeout behavior. This helper does not expose the
 public OWN-02 route, decode PDFs, render tables, or exercise neural-engine
 fallback. The pre-existing job metadata API is unchanged.
