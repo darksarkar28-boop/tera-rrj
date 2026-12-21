@@ -3,6 +3,7 @@
 pub mod r34_neural_ocr_r43_attachment_ingestion_adapter;
 pub mod r34_neural_ocr_r43_attachment_ingestion_schema;
 pub mod r34_neural_ocr_r43_attachment_ingestion_service;
+pub mod tesseract_page;
 
 pub use r34_neural_ocr_r43_attachment_ingestion_adapter::IngestOcrAdapter;
 pub use r34_neural_ocr_r43_attachment_ingestion_schema::{
