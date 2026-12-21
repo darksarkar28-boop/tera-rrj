@@ -14,6 +14,9 @@
 #[cfg(feature = "postgres")]
 pub mod pg;
 
+mod bearer_keyring;
+pub use bearer_keyring::{BearerConfig, FileBearerKeyring, KEYRING_FILE_ENV};
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, Mac};
@@ -40,9 +43,15 @@ pub const MIN_SIGNING_SECRET_BYTES: usize = 32;
 pub const CACHE_CONTROL_NO_STORE: &str = "no-store";
 
 /// Validated runtime configuration loaded strictly from environment variables or explicit injection.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ValidatedEnvConfig {
     signing_secret: Vec<u8>,
+}
+
+impl std::fmt::Debug for ValidatedEnvConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValidatedEnvConfig").finish_non_exhaustive()
+    }
 }
 
 impl ValidatedEnvConfig {
@@ -81,6 +90,8 @@ pub enum AuthConfigError {
     PostgresStorage(&'static str),
     #[error("required environment variable `{0}` is not set")]
     MissingSigningSecret(&'static str),
+    #[error("bearer keyring error: {0}")]
+    Keyring(&'static str),
     #[error("signing secret must be at least {min_bytes} bytes, got {actual_bytes}")]
     WeakSigningSecret {
         min_bytes: usize,
@@ -424,12 +435,16 @@ fn extract_session_cookie(cookie_header: &str) -> Option<String> {
 /// Centralized fail-closed authentication, tenant-isolation, and RBAC guard.
 pub struct AuthGuard<S: AuthStore> {
     store: Arc<S>,
-    config: ValidatedEnvConfig,
+    config: BearerConfig,
 }
 
 impl<S: AuthStore> AuthGuard<S> {
     #[must_use]
     pub fn new(store: Arc<S>, config: ValidatedEnvConfig) -> Self {
+        Self::with_bearer_config(store, config.into())
+    }
+
+    pub fn with_bearer_config(store: Arc<S>, config: BearerConfig) -> Self {
         Self { store, config }
     }
 
@@ -520,7 +535,7 @@ impl<S: AuthStore> AuthGuard<S> {
                 .ok_or_else(|| {
                     AuthErrorResponse::unauthenticated("unsupported authorization scheme")
                 })?;
-            let claims = verify_bearer_token(token, &self.config, now_ms)?;
+            let claims = self.config.verify(token, now_ms)?;
             return Ok(AuthenticatedPrincipal {
                 tenant_id: claims.tenant_id,
                 actor_id: claims.sub,

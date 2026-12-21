@@ -7,7 +7,7 @@ use r2d2_postgres::{
     postgres::{Config, config::SslMode},
     r2d2::Pool,
 };
-use tera_rrj_auth::ValidatedEnvConfig;
+use tera_rrj_auth::BearerConfig;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -22,7 +22,7 @@ async fn main() -> ExitCode {
 
 async fn serve() -> Result<(), &'static str> {
     let dsn = env::var("TERA_RRJ_DATABASE_URL").map_err(|_| "missing TERA_RRJ_DATABASE_URL")?;
-    let auth = ValidatedEnvConfig::from_env().map_err(|_| "invalid TERA_RRJ_SIGNING_SECRET")?;
+    let auth = BearerConfig::from_env().map_err(|_| "invalid bearer signing configuration")?;
     let features = env::var("TERA_RRJ_ENABLED_FEATURES")
         .map_err(|_| "missing TERA_RRJ_ENABLED_FEATURES")?
         .split(',')

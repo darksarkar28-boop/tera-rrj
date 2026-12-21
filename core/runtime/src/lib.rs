@@ -15,9 +15,7 @@ use r2d2_postgres::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tera_rrj_auth::{
-    AuthGuard, IncomingAuthHeaders, RequiredRole, ValidatedEnvConfig, pg::PgAuthStore,
-};
+use tera_rrj_auth::{AuthGuard, BearerConfig, IncomingAuthHeaders, RequiredRole, pg::PgAuthStore};
 use tera_rrj_kernel::{
     FeatureStateRecord, KernelError, blake3_hex, now_ms, pg_state::PgFeatureStore,
     pg_usage::PgUsageLedger,
@@ -277,7 +275,7 @@ async fn usage<M: ManageConnection<Connection = Client>>(
 /// Build the HTTP API. The caller owns transport security for the supplied pool.
 pub fn router<M: ManageConnection<Connection = Client>>(
     pool: Pool<M>,
-    auth: ValidatedEnvConfig,
+    auth: impl Into<BearerConfig>,
     features: BTreeSet<String>,
     max_blocking: usize,
 ) -> Result<Router, &'static str> {
@@ -290,7 +288,10 @@ pub fn router<M: ManageConnection<Connection = Client>>(
     }
     let state = Arc::new(Runtime {
         db: Some(Resources {
-            auth: AuthGuard::new(Arc::new(PgAuthStore::from_pool(pool.clone())), auth),
+            auth: AuthGuard::with_bearer_config(
+                Arc::new(PgAuthStore::from_pool(pool.clone())),
+                auth.into(),
+            ),
             pool,
         }),
         features,
