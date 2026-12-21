@@ -93,6 +93,8 @@ jobs:
           cargo test --locked -p tera-rrj-auth --features postgres
           cargo clippy --locked -p tera-rrj-kernel --features postgres --all-targets -- -D warnings
           cargo test --locked -p tera-rrj-kernel --features postgres
+          cargo clippy --locked -p tera-rrj-runtime --features serve --all-targets -- -D warnings
+          cargo test --locked -p tera-rrj-runtime --features serve
 
   verification-gate:
     name: tera-rrj Verification Gate

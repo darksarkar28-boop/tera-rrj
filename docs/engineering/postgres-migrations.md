@@ -76,3 +76,30 @@ The application role needs schema USAGE and SELECT, INSERT, and UPDATE on
 `tera_rrj_feature_state`, not DELETE. This does not provision feature-specific
 extensions, migrate WAL files, or make a state write and a quota charge one
 transaction. Wire callers and migrate data before changing production storage.
+
+## Opt-in HTTP runtime
+
+Deploy the schema first, provision a least-privilege runtime role, and keep
+credential provisioning in a separate trusted process. The HTTP runtime needs
+to read the auth and usage tables and read/insert/update feature state; it does
+not need to change auth records, set tenant quotas, or delete database rows.
+
+Set `TERA_RRJ_DATABASE_URL`, `TERA_RRJ_SIGNING_SECRET`, and
+`TERA_RRJ_ENABLED_FEATURES` (a comma-separated feature allowlist).
+The process defaults to `127.0.0.1:8080`; keep it behind a TLS-terminating proxy.
+PostgreSQL TLS and hostname verification are required and use the host trust store.
+Start it with:
+
+```sh
+cargo run --locked -p tera-rrj-runtime --features serve
+```
+
+The API serves POST `/api/v1/features/{feature}/state`, GET/PUT/DELETE
+`/api/v1/features/{feature}/state/{id}`, and GET `/api/v1/usage` using
+explicit API-key or bearer credentials. POST requires an `Idempotency-Key`
+and JSON with `id` and `payload`; PUT requires `version` and `payload`.
+The tenant is derived from the verified credential, never from the body.
+Cookie-only authentication is not enabled on this API. The usage route reports
+recorded usage; this generic API does not execute feature engines or charge for
+generic state edits. Production features still need to be wired to their own
+routes and quota charging. The existing PdfOcr CLI is unchanged.

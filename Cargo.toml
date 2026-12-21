@@ -9,6 +9,7 @@ members = [
     "crates/pdfocr-wasm",
     "core/auth",
     "core/kernel",
+    "core/runtime",
 ]
 
 [workspace.package]

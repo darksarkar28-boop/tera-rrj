@@ -1,0 +1,28 @@
+[package]
+name = "tera-rrj-runtime"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+serve = ["dep:axum", "dep:native-tls", "dep:postgres-native-tls", "dep:r2d2_postgres", "dep:serde", "dep:serde_json", "dep:tera-rrj-auth", "dep:tera-rrj-kernel", "dep:tokio"]
+
+[[bin]]
+name = "tera-rrj-runtime"
+path = "src/main.rs"
+required-features = ["serve"]
+
+[dependencies]
+axum = { version = "0.8", optional = true }
+native-tls = { version = "0.2", optional = true }
+postgres-native-tls = { version = "0.5", optional = true }
+r2d2_postgres = { version = "0.18", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+tera-rrj-auth = { path = "../auth", features = ["postgres"], optional = true }
+tera-rrj-kernel = { path = "../kernel", features = ["postgres"], optional = true }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync"], optional = true }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
