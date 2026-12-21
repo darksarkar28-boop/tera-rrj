@@ -1,5 +1,6 @@
 //! Feature `R34-F39`: Standalone Desktop Application (`apps/desktop`).
 
+pub mod offline_store;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::Arc;
