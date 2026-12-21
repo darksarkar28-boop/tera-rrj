@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tera_rrj_kernel::{
     CloudEventEnvelope, FeatureStateRecord, KernelError, OtelRingBuffer,
-    TenantResilienceController, WalEntityRepository, WalUsageLedger,
+    TenantResilienceController, WalEntityRepository,
 };
 
 pub struct BillingAdapter {
@@ -19,7 +19,6 @@ pub struct BillingAdapter {
 impl BillingAdapter {
     pub fn open(
         data_dir: impl AsRef<Path>,
-        ledger: Arc<WalUsageLedger>,
         resilience: Arc<TenantResilienceController>,
         otel: Arc<OtelRingBuffer>,
     ) -> Result<Self, KernelError> {
@@ -27,7 +26,7 @@ impl BillingAdapter {
             data_dir.as_ref().join(format!("{ENTITY_TABLE}.wal")),
         )?);
         Ok(Self {
-            service: BillingEntitlementService::new(repo, ledger, resilience, otel),
+            service: BillingEntitlementService::new(repo, resilience, otel),
         })
     }
 
@@ -85,7 +84,7 @@ mod tests {
     use crate::stripe_usage_metering_self_serve_billing_schema::BillingPlanTier;
     use crate::stripe_usage_metering_self_serve_billing_service::compute_windowed_overage_cents;
     use tempfile::TempDir;
-    use tera_rrj_kernel::{DagEdge, DagNode, DagSpec};
+    use tera_rrj_kernel::{DagEdge, DagNode, DagSpec, WalUsageLedger};
 
     fn setup_adapter(
         rate_capacity: f64,
@@ -101,9 +100,7 @@ mod tests {
             Arc::new(WalUsageLedger::open(dir.path().join("usage_ledger.wal"), 500).unwrap());
         let resilience = Arc::new(TenantResilienceController::new(rate_capacity, 0.0));
         let otel = Arc::new(OtelRingBuffer::new(128));
-        let adapter =
-            BillingAdapter::open(dir.path(), ledger.clone(), resilience.clone(), otel.clone())
-                .unwrap();
+        let adapter = BillingAdapter::open(dir.path(), resilience.clone(), otel.clone()).unwrap();
         (dir, adapter, ledger, resilience, otel)
     }
 
@@ -135,6 +132,7 @@ mod tests {
         assert!(!replayed);
         assert!(resp.entitlement_active);
         assert_eq!(resp.usage_window.overage_cents, 1_200);
+        assert!(!resp.authoritative);
         assert_eq!(resp.entitlement_digest_blake3.len(), 64);
         assert!(!otel.snapshot().is_empty());
     }
@@ -265,17 +263,20 @@ mod tests {
     }
 
     #[test]
-    fn soft_delete_prevents_resurrection_and_preserves_immutable_ledger() {
+    fn preview_lifecycle_never_writes_shared_usage() {
         let (_dir, adapter, ledger, _, _) = setup_adapter(20.0);
+        ledger
+            .record_usage("tenant-a", "smoke", "real-job", 2)
+            .unwrap();
         let (created, _) = adapter.create("tenant-a", "k-del", sample_req()).unwrap();
-        assert_eq!(ledger.tenant_total_units("tenant-a"), 1);
+        assert_eq!(ledger.tenant_total_units("tenant-a"), 2);
 
         adapter.soft_delete("tenant-a", &created.id).unwrap();
         assert!(matches!(
             adapter.get("tenant-a", &created.id),
             Err(KernelError::NotFound(_))
         ));
-        assert_eq!(ledger.tenant_total_units("tenant-a"), 1);
+        assert_eq!(ledger.tenant_total_units("tenant-a"), 2);
     }
 
     #[test]

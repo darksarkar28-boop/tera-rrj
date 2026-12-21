@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tera_rrj_kernel::{
     AuditChain, CloudEventEnvelope, FeatureStateRecord, KernelError, OtelEvent, OtelRingBuffer,
-    TenantResilienceController, WalEntityRepository, WalUsageLedger, compile_bounded_dag,
+    TenantResilienceController, WalEntityRepository, compile_bounded_dag,
 };
 
 fn now_ms() -> u64 {
@@ -44,7 +44,6 @@ pub fn compute_windowed_overage_cents(
 
 pub struct BillingEntitlementService {
     repo: Arc<WalEntityRepository>,
-    ledger: Arc<WalUsageLedger>,
     resilience: Arc<TenantResilienceController>,
     otel: Arc<OtelRingBuffer>,
 }
@@ -52,13 +51,11 @@ pub struct BillingEntitlementService {
 impl BillingEntitlementService {
     pub fn new(
         repo: Arc<WalEntityRepository>,
-        ledger: Arc<WalUsageLedger>,
         resilience: Arc<TenantResilienceController>,
         otel: Arc<OtelRingBuffer>,
     ) -> Self {
         Self {
             repo,
-            ledger,
             resilience,
             otel,
         }
@@ -81,7 +78,7 @@ impl BillingEntitlementService {
             vec![
                 "window_aggregate".into(),
                 "entitlement_cache_eval".into(),
-                "stripe_meter_sync".into(),
+                "preview_only".into(),
             ]
         };
 
@@ -130,7 +127,7 @@ impl BillingEntitlementService {
         );
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, &id, idempotency_key);
-        chain.push("INIT", "METERED", "window_aggregated");
+        chain.push("INIT", "METERED", "client_supplied_preview_units");
         chain.push("METERED", &status, "entitlement_persisted");
 
         let latency_ms = start.elapsed().as_millis() as u64;
@@ -142,6 +139,7 @@ impl BillingEntitlementService {
             status: status.clone(),
             stripe_customer_ref: req.stripe_customer_ref,
             plan_tier: req.plan_tier,
+            authoritative: false,
             entitlement_active,
             allow_overage: req.allow_overage,
             hard_cap_units: req.hard_cap_units,
@@ -169,11 +167,6 @@ impl BillingEntitlementService {
             created_at_ms: ts,
             updated_at_ms: ts,
         })?;
-
-        if !replayed {
-            self.ledger
-                .record_usage(tenant_id, FEATURE_ID, &record.id, 1)?;
-        }
 
         self.otel.push(OtelEvent {
             feature_id: FEATURE_ID.to_string(),
@@ -252,6 +245,7 @@ impl BillingEntitlementService {
 
         let entitlement_active = !resp.hard_cap_units.is_some_and(|c| new_units > c)
             && (new_units <= included || next_allow_overage);
+        resp.authoritative = false;
         resp.entitlement_active = entitlement_active;
         resp.entitlement_digest_blake3 = blake3_hex(
             format!(
@@ -319,7 +313,7 @@ impl BillingEntitlementService {
                 &resp.audit_checksum,
                 resp.degraded_mode,
                 serde_json::json!({
-                    "phase": "window_aggregated",
+                    "phase": "client_supplied_preview_units",
                     "id": resp.id,
                     "metered_units": resp.usage_window.metered_units,
                     "overage_cents": resp.usage_window.overage_cents,
@@ -346,6 +340,7 @@ impl BillingEntitlementService {
 
     fn to_response(rec: FeatureStateRecord) -> Result<BillingEntitlementResponse, KernelError> {
         let mut out: BillingEntitlementResponse = serde_json::from_str(&rec.payload_json)?;
+        out.authoritative = false;
         out.version = rec.version;
         out.status = rec.status;
         out.audit_checksum = rec.audit_checksum;

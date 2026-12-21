@@ -1,5 +1,6 @@
 //! Feature `R34-F20`: Stripe/Usage Metering & Self-Serve Billing (`OWN-14`, `billing/metering`).
 
+pub mod reconciliation;
 pub mod stripe_usage_metering_self_serve_billing_adapter;
 pub mod stripe_usage_metering_self_serve_billing_schema;
 pub mod stripe_usage_metering_self_serve_billing_service;

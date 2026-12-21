@@ -85,6 +85,9 @@ pub struct BillingEntitlementResponse {
     pub status: String,
     pub stripe_customer_ref: String,
     pub plan_tier: BillingPlanTier,
+    /// WAL records are previews, not trusted settlement or admission decisions.
+    #[serde(default)]
+    pub authoritative: bool,
     pub entitlement_active: bool,
     pub allow_overage: bool,
     pub hard_cap_units: Option<u64>,
