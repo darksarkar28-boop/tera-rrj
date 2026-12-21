@@ -256,6 +256,48 @@ for asset in /console /console/app.js /console/style.css; do
 done
 echo "Default image configuration serves no console page or assets."
 
+# A read-only connection is not sufficient for readiness.
+# Keep only column-scoped UPDATE grants and initially omit one required column.
+python - <<'PY'
+import os
+import psycopg
+
+with psycopg.connect(os.environ["TERA_RRJ_DATABASE_URL"]) as connection:
+    connection.execute("REVOKE UPDATE ON tera_rrj.tera_rrj_feature_state FROM smoke_runtime")
+    connection.execute("""GRANT UPDATE (status, payload_json, audit_checksum, deleted_at_ms, updated_at_ms)
+        ON tera_rrj.tera_rrj_feature_state TO smoke_runtime""")
+PY
+for endpoint in "$SMOKE_HTTP" "$disabled_http"; do
+    test "$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$endpoint/readyz")" = 503
+    test "$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$endpoint/healthz")" = 204
+done
+python - <<'PY'
+import os
+import psycopg
+
+with psycopg.connect(os.environ["TERA_RRJ_DATABASE_URL"]) as connection:
+    connection.execute("GRANT UPDATE (version) ON tera_rrj.tera_rrj_feature_state TO smoke_runtime")
+PY
+for endpoint in "$SMOKE_HTTP" "$disabled_http"; do
+    test "$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$endpoint/readyz")" = 204
+done
+python - <<'PY'
+import json
+import os
+import urllib.request
+
+req = urllib.request.Request(
+    os.environ["SMOKE_HTTP"] + "/api/v1/features/smoke/state/one",
+    data=json.dumps({"version": 1, "payload": {"checked_column_grants": True}}).encode(),
+    headers={"Content-Type": "application/json", "X-API-Key": os.environ["SMOKE_API_KEY"]},
+    method="PUT",
+)
+with urllib.request.urlopen(req, timeout=4) as response:
+    assert response.status == 200
+    assert json.loads(response.read())["version"] == 2
+PY
+echo "Both replicas detected incomplete write grants, recovered, and accepted a versioned update."
+
 # Both processes are alive when the new tenant is provisioned and revoked.
 python scripts/db/manage_tenant.py generate-key --key-file "$work/replica-key"
 export REPLICA_SMOKE_API_KEY="$(cat "$work/replica-key")"

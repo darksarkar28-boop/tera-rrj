@@ -273,17 +273,49 @@ async fn usage<M: ManageConnection<Connection = Client>>(
         .await
 }
 
-/// Check the schema and read grants needed by the HTTP runtime without reading tenant data.
+/// Verify the runtime's usable database surface without reading or changing tenant rows.
 pub fn check_database(connection: &mut Client) -> Result<(), &'static str> {
+    // The actual projections are checked even though LIMIT 0 reads no rows.
     connection
         .batch_execute(
-            "SELECT 1 FROM tera_rrj.tera_rrj_auth_api_keys LIMIT 0;
-             SELECT 1 FROM tera_rrj.tera_rrj_auth_sessions LIMIT 0;
-             SELECT 1 FROM tera_rrj.tera_rrj_usage_ledger LIMIT 0;
-             SELECT 1 FROM tera_rrj.tera_rrj_usage_quotas LIMIT 0;
-             SELECT 1 FROM tera_rrj.tera_rrj_feature_state LIMIT 0;",
+            "SELECT id, tenant_id, actor_id, key_hash_sha256, roles_json, revoked_at_ms,
+                created_at_ms, updated_at_ms FROM tera_rrj.tera_rrj_auth_api_keys LIMIT 0;
+         SELECT id, tenant_id, actor_id, session_hash_sha256, roles_json, expires_at_ms,
+                revoked_at_ms, created_at_ms FROM tera_rrj.tera_rrj_auth_sessions LIMIT 0;
+         SELECT entry_id, tenant_id, feature_id, job_id, units_consumed, recorded_at_ms,
+                entry_checksum FROM tera_rrj.tera_rrj_usage_ledger LIMIT 0;
+         SELECT tenant_id, max_units FROM tera_rrj.tera_rrj_usage_quotas LIMIT 0;
+         SELECT feature_id, tenant_id, id, idempotency_key, request_fingerprint, status,
+                payload_json, audit_checksum, version, deleted_at_ms, created_at_ms,
+                updated_at_ms FROM tera_rrj.tera_rrj_feature_state LIMIT 0;",
         )
-        .map_err(|_| "required PostgreSQL schema or read grants are unavailable")
+        .map_err(|_| "required PostgreSQL schema or read grants are unavailable")?;
+
+    // Probe exactly the columns written by admission/update/tombstone operations.
+    // This intentionally accepts column-scoped grants and performs no write.
+    let writable: bool = connection.query_one(
+        "SELECT NOT EXISTS (
+           SELECT 1
+           FROM (VALUES
+             ('tera_rrj.tera_rrj_usage_ledger', 'INSERT',
+                ARRAY['entry_id','tenant_id','feature_id','job_id','units_consumed','recorded_at_ms','entry_checksum']),
+             ('tera_rrj.tera_rrj_feature_state', 'INSERT',
+                ARRAY['feature_id','tenant_id','id','idempotency_key','request_fingerprint','status',
+                      'payload_json','audit_checksum','version','deleted_at_ms','created_at_ms','updated_at_ms']),
+             ('tera_rrj.tera_rrj_feature_state', 'UPDATE',
+                ARRAY['status','payload_json','audit_checksum','version','deleted_at_ms','updated_at_ms'])
+           ) AS grants(relation_name, permission, column_names)
+           CROSS JOIN LATERAL pg_catalog.unnest(grants.column_names) AS columns(column_name)
+           WHERE NOT COALESCE(pg_catalog.has_column_privilege(
+               grants.relation_name, columns.column_name, grants.permission), false)
+         )",
+        &[],
+    ).and_then(|row| row.try_get(0))
+     .map_err(|_| "cannot verify required PostgreSQL write grants")?;
+    if !writable {
+        return Err("required PostgreSQL write grants are unavailable");
+    }
+    Ok(())
 }
 
 async fn ready<M: ManageConnection<Connection = Client>>(

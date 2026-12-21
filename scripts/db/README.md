@@ -134,10 +134,13 @@ Publish HTTP only through your trusted HTTPS ingress, or bind the
 published host port to loopback. Probe `/healthz` for process liveness and
 `/readyz` for service readiness. Both return `204` when available;
 `/readyz` returns `503` on database failure, missing schema/read grants,
-probe timeout, or exhausted worker capacity. The probe does not verify
-write grants, credentials, or domain engines; exercise an authenticated
-API call before promotion. Use multiple consecutive readiness failures
-before removing a replica to avoid flapping on a brief capacity spike.
+probe timeout, missing required write-column grants, or exhausted worker
+capacity. The probe checks the runtime's actual read projections and
+write-column privileges without reading or changing tenant rows. It does
+not verify that data, constraints, credentials, or domain engines are
+correct; exercise an authenticated read and write before promotion. Use
+multiple consecutive readiness failures before removing a replica to avoid
+flapping on a brief capacity spike.
 On Unix, SIGTERM (including container stop) stops accepting new requests
 and lets in-flight requests finish; set an appropriate shutdown grace
 period. Verify secret rotation and ingress in each real deployment.
