@@ -24,7 +24,7 @@ jobs:
       pull-requests: read
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@0634a2670c59f64b4a01f0f96f84700a4088b9f0 # v2.12.0
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
 
@@ -83,6 +83,14 @@ jobs:
         env:
           TERA_RRJ_TEST_DATABASE_URL: postgresql://postgres:migration-tests@localhost:${{ job.services.postgres.ports[5432] }}/postgres
         run: python -m unittest discover -s scripts/db -p 'test_*.py' -v
+      - name: Apply database schema and verify the Rust auth store
+        env:
+          TERA_RRJ_DATABASE_URL: postgresql://postgres:migration-tests@localhost:${{ job.services.postgres.ports[5432] }}/postgres
+          TERA_RRJ_TEST_DATABASE_URL: postgresql://postgres:migration-tests@localhost:${{ job.services.postgres.ports[5432] }}/postgres
+        run: |
+          python scripts/db/migrate_postgres.py
+          cargo clippy --locked -p tera-rrj-auth --features postgres --all-targets -- -D warnings
+          cargo test --locked -p tera-rrj-auth --features postgres
 
   verification-gate:
     name: tera-rrj Verification Gate
@@ -101,7 +109,7 @@ jobs:
           exit 1
 
       - name: Harden Runner
-        uses: step-security/harden-runner@0634a2670c59f64b4a01f0f96f84700a4088b9f0 # v2.12.0
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
           egress-policy: audit
 

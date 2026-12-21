@@ -11,6 +11,9 @@
 //! - Fail-closed HTTP semantics: `401 UNAUTHENTICATED`, `403 TENANT_HEADER_MISMATCH`,
 //!   `403 TENANT_MISMATCH`, `403 FORBIDDEN_ROLE`, all paired with `Cache-Control: no-store`.
 
+#[cfg(feature = "postgres")]
+pub mod pg;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, Mac};
@@ -73,6 +76,9 @@ impl ValidatedEnvConfig {
 /// Configuration errors when initializing the centralized auth guard.
 #[derive(Debug, Error)]
 pub enum AuthConfigError {
+    #[cfg(feature = "postgres")]
+    #[error("PostgreSQL auth storage error: {0}")]
+    PostgresStorage(&'static str),
     #[error("required environment variable `{0}` is not set")]
     MissingSigningSecret(&'static str),
     #[error("signing secret must be at least {min_bytes} bytes, got {actual_bytes}")]

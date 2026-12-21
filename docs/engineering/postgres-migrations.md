@@ -29,3 +29,17 @@ disposable PostgreSQL database and run:
 ```sh
 .venv/bin/python -m unittest discover -s scripts/db -p 'test_*.py' -v
 ```
+
+## Using the PostgreSQL auth store
+
+Enable the `postgres` feature on `tera-rrj-auth` and construct a
+`tera_rrj_auth::pg::TlsPgAuthStore` with the application role's database URL
+and a bounded pool size. The default constructor requires TLS and verifies the
+server hostname against the operating system trust store. Use an application
+role with only the necessary read/write rights to the auth tables. Database
+lookups fail closed; credential write errors are returned to the caller.
+The existing `AuthStore` interface is synchronous, so async servers should
+call it in a bounded blocking worker rather than on a reactor thread.
+
+Wiring an application to this store is a separate step from deploying the schema.
+The migration command does not copy credentials out of the file-backed store.
