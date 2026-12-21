@@ -235,26 +235,6 @@ print("Tenant operator CLI passed: verified TLS, restricted grants, live revocat
 PY
 
 
-docker stop -t 10 "$postgres" >/dev/null
-code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$SMOKE_HTTP/readyz")
-test "$code" = 503
-code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$SMOKE_HTTP/healthz")
-test "$code" = 204
-docker start "$postgres" >/dev/null
-for _ in {1..30}; do
-    code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$SMOKE_HTTP/readyz" || true)
-    if [[ "$code" = 204 ]]; then
-        break
-    fi
-    sleep 1
-done
-test "$code" = 204
-# Recovery is meaningful only if the same runtime container stayed up.
-docker stop -t 10 "$runtime" >/dev/null
-test "$(docker inspect -f '{{.State.ExitCode}}' "$runtime")" = 0
-echo "Readiness failed closed during storage outage, recovered without an app restart, and exited cleanly on SIGTERM."
-
-
 # A default deployment must not serve the console or its scripts.
 grep -v '^TERA_RRJ_ENABLE_CONSOLE=' "$work/runtime.env" >"$work/runtime-disabled.env"
 docker run -d --name "$runtime_disabled" --network "$network" -p 127.0.0.1::8080 \
@@ -275,3 +255,39 @@ for asset in /console /console/app.js /console/style.css; do
     test "$code" = 404
 done
 echo "Default image configuration serves no console page or assets."
+
+# Both processes are alive when the new tenant is provisioned and revoked.
+python scripts/db/manage_tenant.py generate-key --key-file "$work/replica-key"
+export REPLICA_SMOKE_API_KEY="$(cat "$work/replica-key")"
+python scripts/db/check_runtime_replicas.py "$SMOKE_HTTP" "$disabled_http" unissued
+python scripts/db/manage_tenant.py set-quota --tenant replicas --units 1 --reference CI-REPLICA
+register_key replicas replica-key operator
+python scripts/db/check_runtime_replicas.py "$SMOKE_HTTP" "$disabled_http" active
+python scripts/db/manage_tenant.py revoke-key --tenant replicas --key-id replica-key --reference CI-REPLICA
+python scripts/db/check_runtime_replicas.py "$SMOKE_HTTP" "$disabled_http" revoked
+unset REPLICA_SMOKE_API_KEY
+
+docker stop -t 10 "$postgres" >/dev/null
+for endpoint in "$SMOKE_HTTP" "$disabled_http"; do
+    code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$endpoint/readyz")
+    test "$code" = 503
+    code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$endpoint/healthz")
+    test "$code" = 204
+done
+docker start "$postgres" >/dev/null
+for endpoint in "$SMOKE_HTTP" "$disabled_http"; do
+    for _ in {1..30}; do
+        code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$endpoint/readyz" || true)
+        if [[ "$code" = 204 ]]; then
+            break
+        fi
+        sleep 1
+    done
+    test "$code" = 204
+done
+# Recovery is meaningful only if the same runtime containers stayed up.
+for app in "$runtime" "$runtime_disabled"; do
+    docker stop -t 10 "$app" >/dev/null
+    test "$(docker inspect -f '{{.State.ExitCode}}' "$app")" = 0
+done
+echo "Both replicas failed readiness during storage outage, recovered without restart, and exited cleanly on SIGTERM."
