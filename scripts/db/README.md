@@ -145,6 +145,27 @@ On Unix, SIGTERM (including container stop) stops accepting new requests
 and lets in-flight requests finish; set an appropriate shutdown grace
 period. Verify secret rotation and ingress in each real deployment.
 
+### Staged bearer key rotation
+
+Use an approved secret manager and test against a designated synthetic
+tenant before changing token issuance. Publish the replacement and the
+retiring verifier together, with an explicit retirement deadline sized
+for your token lifetime, projection delay, and clock skew. Keep issuers
+on the old key until authenticated probes against **each replica** accept
+the new key; a load-balanced probe alone cannot confirm convergence.
+Switch issuers, monitor authentication failures, and remove the retiring
+verifier only after the overlap. Probe every replica again before calling
+the rotation complete. Never restore a retired key if compromise is
+suspected.
+
+If a projection is withdrawn, bearer verification on the affected
+replica fails closed rather than reusing an old keyring. Process
+liveness and API-key authentication can still be healthy. Monitor a
+synthetic bearer-authenticated request separately and restore only an
+approved projection; no process restart should be needed. The packaged
+CI rehearsal uses independently mounted disposable projections; it does
+not certify a live secret-manager deployment.
+
 ### Optional operator console
 
 Set `TERA_RRJ_ENABLE_CONSOLE=1` to serve `/console` on the runtime

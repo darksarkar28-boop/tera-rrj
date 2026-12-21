@@ -123,22 +123,15 @@ docker run -d --name "$runtime" --network "$network" -p 127.0.0.1::8080 \
 export SMOKE_HTTP="http://$(docker port "$runtime" 8080/tcp)"
 export SMOKE_KEYRING="$work/keyring/keyring.json"
 python - <<'PY'
-import base64
-import hmac
 import json
 import os
-from pathlib import Path
-import secrets
-import tempfile
 import time
 import urllib.error
 import urllib.request
 
-def request(method, path, body=None, *, auth=True, bearer=None, idem=""):
+def request(method, path, body=None, *, auth=True, idem=""):
     headers = {"Content-Type": "application/json", "Idempotency-Key": idem}
-    if bearer is not None:
-        headers["Authorization"] = "Bearer " + bearer
-    elif auth:
+    if auth:
         headers["X-API-Key"] = os.environ["SMOKE_API_KEY"]
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(os.environ["SMOKE_HTTP"] + path, data, headers, method=method)
@@ -166,42 +159,7 @@ assert request("POST", route, {"id": "one", "payload": {}}, idem="one")[0] == 20
 assert request("POST", route, {"id": "two", "payload": {}}, idem="two")[0] == 429
 assert request("GET", route + "/two")[0] == 404
 assert json.loads(request("GET", "/api/v1/usage")[1]) == {"units": 1}
-keyring = Path(os.environ["SMOKE_KEYRING"])
-original = json.loads(keyring.read_text(encoding="utf-8"))["keys"][0]
-replacement = {"id": "replacement", "secret_b64url": secrets.token_urlsafe(48)}
-
-def encode(value):
-    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
-
-def token(key):
-    claims = {"tenant_id": "smoke", "sub": "rotation-smoke", "roles": ["viewer"],
-              "exp_ms": time.time_ns() // 1_000_000 + 120_000}
-    prefix = f"v2.{key['id']}.{encode(json.dumps(claims).encode())}"
-    secret = base64.urlsafe_b64decode(key["secret_b64url"] + "===")
-    return f"{prefix}.{encode(hmac.digest(secret, prefix.encode(), 'sha256'))}"
-
-def publish(active, keys):
-    # The directory mount (not a single-file mount) must expose atomic renames.
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=keyring.parent,
-                                     delete=False) as output:
-        json.dump({"active_key_id": active, "keys": keys}, output)
-        os.fchmod(output.fileno(), 0o640)
-        updated = Path(output.name)
-    assert updated.stat().st_gid == keyring.stat().st_gid
-    os.replace(updated, keyring)
-
-old_token, new_token = token(original), token(replacement)
-usage = "/api/v1/usage"
-assert request("GET", usage, bearer=old_token)[0] == 200
-assert request("GET", usage, bearer=new_token)[0] == 401
-retiring = dict(original, verify_until_ms=time.time_ns() // 1_000_000 + 60_000)
-publish(replacement["id"], [replacement, retiring])
-assert request("GET", usage, bearer=new_token)[0] == 200
-assert request("GET", usage, bearer=old_token)[0] == 200
-publish(replacement["id"], [replacement])
-assert request("GET", usage, bearer=old_token)[0] == 401
-assert request("GET", usage, bearer=new_token)[0] == 200
-print("Container deployment passed: verified TLS, auth, quota, replay, rollback, and live key rotation.")
+print("Container deployment passed: verified TLS, auth, quota, replay, and rollback.")
 PY
 
 
@@ -242,9 +200,15 @@ PY
 
 # A default deployment must not serve the console or its scripts.
 grep -v '^TERA_RRJ_ENABLE_CONSOLE=' "$work/runtime.env" >"$work/runtime-disabled.env"
+mkdir "$work/replica-keys"
+cp "$SMOKE_KEYRING" "$work/replica-keys/keyring.json"
+sudo chgrp 10001 "$work/replica-keys" "$work/replica-keys/keyring.json"
+sudo chmod 2750 "$work/replica-keys"
+chmod 0640 "$work/replica-keys/keyring.json"
+export SMOKE_REPLICA_KEYRING="$work/replica-keys/keyring.json"
 docker run -d --name "$runtime_disabled" --network "$network" -p 127.0.0.1::8080 \
     --read-only --cap-drop=ALL --security-opt=no-new-privileges \
-    -v "$work/source-db/server.crt:/tls/ca.crt:ro" -v "$work/keyring:/keys:ro" \
+    -v "$work/source-db/server.crt:/tls/ca.crt:ro" -v "$work/replica-keys:/keys:ro" \
     --env-file "$work/runtime-disabled.env" "$image" >/dev/null
 disabled_http="http://$(docker port "$runtime_disabled" 8080/tcp)"
 for _ in {1..30}; do
@@ -255,6 +219,10 @@ for _ in {1..30}; do
     sleep 1
 done
 test "$code" = 204
+
+# Distinct projections let the test model a staged rollout and a partial outage.
+python scripts/db/check_runtime_bearer_rotation.py "$SMOKE_HTTP" "$disabled_http"
+
 for asset in /console /console/app.js /console/style.css; do
     code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$disabled_http$asset")
     test "$code" = 404
