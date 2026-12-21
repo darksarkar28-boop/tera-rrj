@@ -1,0 +1,28 @@
+.workspace-palette {
+  background-color: #fff;
+  color: #142034;
+  border: 1px solid #68778d;
+  border-radius: .6rem;
+  max-inline-size: min(32rem, calc(100vw - 2rem));
+  inline-size: 100%;
+  box-sizing: border-box;
+  padding: 1rem;
+}
+.workspace-palette::backdrop { background: rgb(20 32 52 / .65); }
+.workspace-palette h2 { margin-block-start: 0; }
+.workspace-palette input, .workspace-palette button {
+  box-sizing: border-box;
+  font: inherit;
+  min-block-size: 2.75rem;
+}
+.workspace-palette input { display: block; inline-size: 100%; margin-block-start: .35rem; }
+.workspace-palette button {
+  background: #f1f5fc;
+  color: #142034;
+  border: 1px solid #68778d;
+  border-radius: .3rem;
+  padding-inline: .75rem;
+}
+.workspace-palette :focus-visible { outline: 3px solid #164ea9; outline-offset: 2px; }
+.workspace-palette ul { list-style: none; padding: 0; display: grid; gap: .4rem; }
+.workspace-palette li button { inline-size: 100%; text-align: start; }
