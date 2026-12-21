@@ -1,5 +1,6 @@
 //! Feature `R34-F32`: Sandboxed Plugin & Marketplace Hook Runtime (`plugins/runtime`).
 
+pub mod pure_hook;
 pub mod sandboxed_plugin_marketplace_hook_runtime_adapter;
 pub mod sandboxed_plugin_marketplace_hook_runtime_schema;
 pub mod sandboxed_plugin_marketplace_hook_runtime_service;
