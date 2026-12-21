@@ -1,9 +1,8 @@
 //! Feature `R34-F42`: Hybrid ONNX Layout + Open-Weight VLM Cascade (`ocr/vlm-cascade`).
 //!
-//! Routes pages through a 3-tier confidence cascade (`tier1_pdfium_fast`, `tier2_onnx_doclayout`,
-//! `tier3_open_weight_vlm`) with degraded CPU fallback (`tier2_onnx_cpu_fallback`), enforces an
-//! allowlist of open-weight VLM models, activates `dynamic_tile_batching` to mitigate GPU OOM
-//! under low VRAM or high DPI, and evaluates the `<1100ms` latency + `>0.98` table F1 SLA.
+//! The Rust service records routing and SLA metadata from caller inputs.
+//! The CLI under `tools/` independently runs a real, bounded CPU ONNX tile
+//! scorer. It does not mount production DocLayout or VLM backends.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
