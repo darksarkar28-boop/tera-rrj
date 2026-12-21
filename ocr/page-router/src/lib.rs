@@ -1,9 +1,7 @@
 //! Feature `R34-F41`: Smart Born-Digital vs Scanned Page Router (`ocr/page-router`).
 //!
-//! Performs zero-egress local PDF text-layer entropy, printable-glyph ratio, and
-//! Unicode replacement-character (`U+FFFD`) probing to route born-digital pages onto
-//! the fast path while escalating scanned or garbled `ToUnicode` pages to OCR, and
-//! falling back to `local_pdfium_fallback` under degraded/circuit-open resilience states.
+//! This Rust service records and evaluates supplied metrics. The Linux pilot
+//! under `tools/` computes page-local candidates directly from PDF bytes.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
