@@ -3,6 +3,7 @@
 pub mod air_gapped_sovereign_docker_helm_bundle_adapter;
 pub mod air_gapped_sovereign_docker_helm_bundle_schema;
 pub mod air_gapped_sovereign_docker_helm_bundle_service;
+pub mod oci_layout;
 
 pub use air_gapped_sovereign_docker_helm_bundle_adapter::SovereignDeployAdapter;
 pub use air_gapped_sovereign_docker_helm_bundle_schema::{
