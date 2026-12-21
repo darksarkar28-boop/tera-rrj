@@ -1,0 +1,9 @@
+{
+  "initial": "01016500040104626f64790568656c6c6f00",
+  "left": "0101ca01008465040620776f726c6400",
+  "right": "0101af020044650004e286922000",
+  "vector_after_edits": "03af0202ca01066505",
+  "deletion": "000165010005",
+  "with_both": "→ hello world",
+  "after_deletion": "→  world"
+}

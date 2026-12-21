@@ -14,3 +14,5 @@ pub use r11_crdt_multiplayer_co_editing_presence_schema::{
 pub use r11_crdt_multiplayer_co_editing_presence_service::{
     CrdtCollabService, compute_snapshot_digest, merge_state_vectors,
 };
+
+pub mod yjs_room;
