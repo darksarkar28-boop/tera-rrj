@@ -1,0 +1,31 @@
+# Deploy the foundation database schema
+
+Use PostgreSQL 17 and Python 3.12 or newer. Run as a deployment role allowed
+to create the dedicated `tera_rrj` schema and its objects in the target database.
+Supply `TERA_RRJ_DATABASE_URL` through the deployment secret store, not as a
+command-line argument. For external database connections, require TLS with
+server verification and configure the trusted CA.
+
+```sh
+python -m venv .venv
+.venv/bin/python -m pip install -r scripts/db/requirements.txt
+.venv/bin/python scripts/db/migrate_postgres.py
+```
+
+The runner applies the checked-in auth and kernel migrations in one transaction.
+A database advisory lock prevents two launches from applying migrations at the
+same time. An applied file's checksum is permanent: add a new, sequential file
+instead of editing history. A failure rolls back the entire pending batch.
+A non-empty schema without a migration ledger needs a reviewed adoption plan;
+the command will not treat existing tables as automatically compatible.
+
+This command provisions the schema only. It does not import WAL or JSON records,
+grant application roles, or switch running services to PostgreSQL. Application
+roles should not own this schema or be able to modify the migration ledger.
+
+To run the migration integration tests, set `TERA_RRJ_TEST_DATABASE_URL` to a
+disposable PostgreSQL database and run:
+
+```sh
+.venv/bin/python -m unittest discover -s scripts/db -p 'test_*.py' -v
+```
