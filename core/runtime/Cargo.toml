@@ -22,7 +22,7 @@ serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 tera-rrj-auth = { path = "../auth", features = ["postgres"], optional = true }
 tera-rrj-kernel = { path = "../kernel", features = ["postgres"], optional = true }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync"], optional = true }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"], optional = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

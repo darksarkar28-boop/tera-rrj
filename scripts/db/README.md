@@ -88,7 +88,13 @@ the runtime group read access to the key file (for example mode 0640);
 mounting only the file can hide atomic replacements. Verify the secret
 manager actually projects new files before retiring an existing key.
 Publish HTTP only through your trusted HTTPS ingress, or bind the
-published host port to loopback. Use `/healthz` as a liveness probe;
-exercise an authenticated API call for database readiness. Production
-secret rotation and the actual ingress must still be verified for each
-deployment.
+published host port to loopback. Probe `/healthz` for process liveness and
+`/readyz` for service readiness. Both return `204` when available;
+`/readyz` returns `503` on database failure, missing schema/read grants,
+probe timeout, or exhausted worker capacity. The probe does not verify
+write grants, credentials, or domain engines; exercise an authenticated
+API call before promotion. Use multiple consecutive readiness failures
+before removing a replica to avoid flapping on a brief capacity spike.
+On Unix, SIGTERM (including container stop) stops accepting new requests
+and lets in-flight requests finish; set an appropriate shutdown grace
+period. Verify secret rotation and ingress in each real deployment.

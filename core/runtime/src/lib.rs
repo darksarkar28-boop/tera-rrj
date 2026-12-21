@@ -1,6 +1,6 @@
 //! Opt-in HTTP composition root for the PostgreSQL foundation.
 #![cfg(feature = "serve")]
-use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc};
+use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -272,6 +272,41 @@ async fn usage<M: ManageConnection<Connection = Client>>(
         .await
 }
 
+/// Check the schema and read grants needed by the HTTP runtime without reading tenant data.
+pub fn check_database(connection: &mut Client) -> Result<(), &'static str> {
+    connection
+        .batch_execute(
+            "SELECT 1 FROM tera_rrj.tera_rrj_auth_api_keys LIMIT 0;
+             SELECT 1 FROM tera_rrj.tera_rrj_auth_sessions LIMIT 0;
+             SELECT 1 FROM tera_rrj.tera_rrj_usage_ledger LIMIT 0;
+             SELECT 1 FROM tera_rrj.tera_rrj_usage_quotas LIMIT 0;
+             SELECT 1 FROM tera_rrj.tera_rrj_feature_state LIMIT 0;",
+        )
+        .map_err(|_| "required PostgreSQL schema or read grants are unavailable")
+}
+
+async fn ready<M: ManageConnection<Connection = Client>>(
+    State(runtime): State<Arc<Runtime<M>>>,
+) -> StatusCode {
+    let Ok(permit) = runtime.slots.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    let worker = tokio::task::spawn_blocking(move || {
+        // Keep the permit until the synchronous client returns, even when the HTTP probe times out.
+        let _permit = permit;
+        let mut connection = runtime
+            .db()
+            .pool
+            .get_timeout(Duration::from_millis(900))
+            .map_err(|_| "database connection unavailable")?;
+        check_database(&mut connection)
+    });
+    match tokio::time::timeout(Duration::from_secs(2), worker).await {
+        Ok(Ok(Ok(()))) => StatusCode::NO_CONTENT,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
 /// Build the HTTP API. The caller owns transport security for the supplied pool.
 pub fn router<M: ManageConnection<Connection = Client>>(
     pool: Pool<M>,
@@ -299,6 +334,7 @@ pub fn router<M: ManageConnection<Connection = Client>>(
     });
     Ok(Router::new()
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
+        .route("/readyz", get(ready::<M>))
         .route("/api/v1/features/{feature}/state", post(create::<M>))
         .route(
             "/api/v1/features/{feature}/state/{id}",

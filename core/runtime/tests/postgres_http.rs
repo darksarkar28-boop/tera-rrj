@@ -73,6 +73,13 @@ async fn postgres_api_enforces_auth_scope_and_lifecycle() {
         tera_rrj_runtime::router(pool, ValidatedEnvConfig::from_secret(&[99; 32]).unwrap(), ["test".into()].into(), 4).unwrap()
     }).await.unwrap();
 
+    for probe in ["/healthz", "/readyz"] {
+        assert_eq!(
+            request(&app, "GET", probe, None, None, None).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+    }
+
     let collection = "/api/v1/features/test/state";
     let item = "/api/v1/features/test/state/id";
     let body = json!({"id":"id","payload":{"x":1}});

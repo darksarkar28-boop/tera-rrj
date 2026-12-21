@@ -55,15 +55,10 @@ async fn serve() -> Result<(), &'static str> {
                 MakeTlsConnector::new(tls),
             ))
             .map_err(|_| "database pool unavailable")?;
-        pool.get()
-            .map_err(|_| "database connection unavailable")?
-            .batch_execute(
-                "SELECT 1 FROM tera_rrj.tera_rrj_auth_api_keys LIMIT 0;
-             SELECT 1 FROM tera_rrj.tera_rrj_usage_ledger LIMIT 0;
-             SELECT 1 FROM tera_rrj.tera_rrj_usage_quotas LIMIT 0;
-             SELECT 1 FROM tera_rrj.tera_rrj_feature_state LIMIT 0;",
-            )
-            .map_err(|_| "required PostgreSQL schema or grants are missing")?;
+        {
+            let mut connection = pool.get().map_err(|_| "database connection unavailable")?;
+            tera_rrj_runtime::check_database(&mut connection)?;
+        }
         Ok::<_, &'static str>(pool)
     })
     .await
@@ -72,9 +67,18 @@ async fn serve() -> Result<(), &'static str> {
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .map_err(|_| "cannot bind HTTP listener")?;
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|_| "cannot register termination signal")?;
     eprintln!("tera-rrj-runtime listening on {address}");
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
+            #[cfg(unix)]
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = terminate.recv() => {},
+            }
+            #[cfg(not(unix))]
             let _ = tokio::signal::ctrl_c().await;
         })
         .await

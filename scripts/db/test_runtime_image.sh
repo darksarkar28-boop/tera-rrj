@@ -134,6 +134,7 @@ for _ in range(60):
 else:
     raise RuntimeError("Runtime container did not become healthy")
 route = "/api/v1/features/smoke/state"
+assert request("GET", "/readyz", auth=False)[0] == 204
 assert request("GET", "/api/v1/usage", auth=False)[0] == 401
 assert request("POST", route, {"id": "one", "payload": {}}, idem="one")[0] == 201
 assert request("POST", route, {"id": "one", "payload": {}}, idem="one")[0] == 200
@@ -177,3 +178,23 @@ assert request("GET", usage, bearer=old_token)[0] == 401
 assert request("GET", usage, bearer=new_token)[0] == 200
 print("Container deployment passed: verified TLS, auth, quota, replay, rollback, and live key rotation.")
 PY
+
+
+docker stop -t 10 "$postgres" >/dev/null
+code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$SMOKE_HTTP/readyz")
+test "$code" = 503
+code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$SMOKE_HTTP/healthz")
+test "$code" = 204
+docker start "$postgres" >/dev/null
+for _ in {1..30}; do
+    code=$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' "$SMOKE_HTTP/readyz" || true)
+    if [[ "$code" = 204 ]]; then
+        break
+    fi
+    sleep 1
+done
+test "$code" = 204
+# Recovery is meaningful only if the same runtime container stayed up.
+docker stop -t 10 "$runtime" >/dev/null
+test "$(docker inspect -f '{{.State.ExitCode}}' "$runtime")" = 0
+echo "Readiness failed closed during storage outage, recovered without an app restart, and exited cleanly on SIGTERM."
