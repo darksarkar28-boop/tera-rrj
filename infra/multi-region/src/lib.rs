@@ -1,5 +1,7 @@
 //! Feature `R34-F36`: Active-Active Multi-Region Geo-Replication (`infra/multi-region`).
 
+pub mod read_routing;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::Arc;
