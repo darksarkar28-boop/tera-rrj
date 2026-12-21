@@ -3,6 +3,7 @@
 pub mod edge_caching_streaming_latency_optimization_adapter;
 pub mod edge_caching_streaming_latency_optimization_schema;
 pub mod edge_caching_streaming_latency_optimization_service;
+pub mod response_store;
 
 pub use edge_caching_streaming_latency_optimization_adapter::PerfCacheAdapter;
 pub use edge_caching_streaming_latency_optimization_schema::{
