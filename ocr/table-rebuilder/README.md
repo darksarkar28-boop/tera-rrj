@@ -52,3 +52,16 @@ column positions. Missing or competing gaps fail without emitting partial result
 use explicit columns for those layouts. Poppler has input, output, memory, CPU
 and wall-time limits. PDF bytes and intermediate XML are not written to named
 files. These limits are not a sandbox for a hosted endpoint.
+
+## Image-only scanned PDFs
+
+Install Tesseract and its English language data (Ubuntu: `tesseract-ocr` and
+`tesseract-ocr-eng`) in addition to Poppler. Add `--ocr-english` to the
+command above for a local raster/OCR pass at 216 DPI. It supports up to eight
+pages, converts word rectangles back into PDF points, and rejects a detected
+word in the selected region if its confidence is below 60. The OCR stage is
+bounded by image size, text/word count and a total processing deadline. No
+named raster files are created. The table area and header remain required;
+OCR confidence is not an accuracy guarantee, and faint or missing text
+may not be detected. This does not infer merged-cell spans, support other
+languages, or establish a secure hosted OCR service.

@@ -1,4 +1,4 @@
-name: R34-F44 Digital PDF Table Fixtures
+name: R34-F44 PDF Table Fixtures
 on:
   pull_request:
     paths:
@@ -7,17 +7,17 @@ on:
 permissions:
   contents: read
 jobs:
-  digital-pdf:
+  pdf-tables:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Poppler
+      - name: Install Poppler and local English OCR
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends poppler-utils
+          sudo apt-get install --yes --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-eng
       - name: Exercise PDF input through the Rust table CLI
         run: |
           cargo build --locked --manifest-path ocr/table-rebuilder/Cargo.toml --target-dir "$RUNNER_TEMP/rrj-f44-target" --bin rebuild-table

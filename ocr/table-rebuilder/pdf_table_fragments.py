@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Adapt bounded born-digital PDF table regions to rebuild-table JSON on Linux."""
+"""Adapt bounded digital or scanned PDF table regions to rebuild-table JSON on Linux."""
 import argparse
 from bisect import bisect_right
 import json
 import math
 import os
+import re
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 
 INPUT_BYTES = 16 * 1024 * 1024
@@ -16,29 +18,109 @@ PAGES = 128
 WORDS = 20_000
 ROW_TOLERANCE = 2.0
 MIN_GUTTER = 6.0
+OCR_PAGES = 8
+OCR_DPI = 216
+OCR_IMAGE_BYTES = 24 * 1024 * 1024
+OCR_TEXT_BYTES = 2 * 1024 * 1024
+OCR_DEADLINE = 55
+OCR_MIN_CONFIDENCE = 60.0
+OCR_ROW_TOLERANCE = 4.0
 NS = "{http://www.w3.org/1999/xhtml}"
+
+
+def capture(command, data, limit, timeout, cpu=5):
+    # Anonymous Linux file descriptor: no named temporary files or persistent output.
+    if timeout <= 0:
+        raise ValueError("PDF extraction deadline exceeded")
+    with os.fdopen(os.memfd_create("rrj-table-output", os.MFD_CLOEXEC), "w+b") as output:
+        proc = subprocess.run(
+            ["/usr/bin/prlimit", f"--cpu={cpu}:{cpu}", "--as=536870912:536870912",
+             f"--fsize={limit}:{limit}", "--", *command],
+            input=data, stdout=output, stderr=subprocess.DEVNULL, timeout=timeout,
+            check=False, env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+        )
+        if proc.returncode or output.tell() >= limit:
+            raise ValueError("PDF extraction failed or exceeded its budget")
+        output.seek(0)
+        return output.read(limit + 1)
 
 
 def extract_xml(pdf):
     if len(pdf) > INPUT_BYTES:
         raise ValueError("PDF input limit exceeded")
-    # Anonymous Linux file descriptor: no named temporary files or persistent output.
-    with os.fdopen(os.memfd_create("rrj-table-bbox", os.MFD_CLOEXEC), "w+b") as output:
-        proc = subprocess.run(
-            ["/usr/bin/prlimit", "--cpu=5:5", "--as=536870912:536870912",
-             f"--fsize={XML_BYTES}:{XML_BYTES}", "--",
-             "/usr/bin/pdftotext", "-f", "1", "-l", str(PAGES + 1),
-             "-bbox", "-enc", "UTF-8", "-", "-"],
-            input=pdf, stdout=output, stderr=subprocess.DEVNULL, timeout=8,
-            check=False,
-        )
-        if proc.returncode or output.tell() >= XML_BYTES:
-            raise ValueError("PDF extraction failed or exceeded its budget")
-        output.seek(0)
-        data = output.read(XML_BYTES + 1)
+    data = capture(
+        ["/usr/bin/pdftotext", "-f", "1", "-l", str(PAGES + 1),
+         "-bbox", "-enc", "UTF-8", "-", "-"], pdf, XML_BYTES, 8,
+    )
     if b"<!ENTITY" in data or len(data) > XML_BYTES:
         raise ValueError("unsupported PDF extractor output")
     return ET.fromstring(data)
+
+
+def ocr_xml(pdf):
+    """Produce the same normalized word geometry from image-only PDF pages."""
+    if len(pdf) > INPUT_BYTES:
+        raise ValueError("PDF input limit exceeded")
+    deadline = time.monotonic() + OCR_DEADLINE
+
+    def remaining():
+        return min(12, deadline - time.monotonic())
+
+    info = capture(["/usr/bin/pdfinfo", "-"], pdf, 65_536, remaining())
+    count = re.findall(rb"^Pages:\s+([1-9][0-9]*)\s*$", info, re.MULTILINE)
+    if len(count) != 1 or not 0 < int(count[0]) <= OCR_PAGES:
+        raise ValueError("unsupported OCR page count")
+
+    root = ET.Element("ocr")
+    scale = OCR_DPI / 72
+    remaining_words = WORDS
+    remaining_text = OCR_TEXT_BYTES
+    for number in range(1, int(count[0]) + 1):
+        image = capture(
+            ["/usr/bin/pdftoppm", "-r", str(OCR_DPI), "-f", str(number),
+             "-l", str(number), "-singlefile", "-"],
+            pdf, OCR_IMAGE_BYTES, remaining(),
+        )
+        magic, dims, depth, pixels = image.split(b"\n", 3)
+        width, height = map(int, dims.split())
+        if (magic != b"P6" or depth != b"255" or width <= 0 or height <= 0
+                or width * height * 3 != len(pixels)):
+            raise ValueError("unexpected page raster")
+        # Drop the split pixel copy before invoking OCR.
+        del pixels
+        del dims
+        raw = capture(
+            ["/usr/bin/tesseract", "stdin", "stdout", "-l", "eng",
+             "--dpi", str(OCR_DPI), "--psm", "6", "tsv"],
+            image, remaining_text, remaining(), cpu=8,
+        )
+        remaining_text -= len(raw)
+        page = ET.SubElement(root, f"{NS}page", {
+            "width": str(width / scale), "height": str(height / scale), "ocr": "yes",
+        })
+        lines = raw.decode("utf-8").splitlines()
+        if not lines or not lines[0].startswith("level\tpage_num\t"):
+            raise ValueError("unexpected OCR response")
+        for line in lines[1:]:
+            fields = line.split("\t", 11)
+            if len(fields) != 12 or fields[0] not in ("1", "2", "3", "4", "5"):
+                raise ValueError("malformed OCR row")
+            if fields[0] != "5":
+                continue
+            remaining_words -= 1
+            if remaining_words < 0:
+                raise ValueError("OCR word limit exceeded")
+            x, y, w, h = map(int, fields[6:10])
+            confidence = float(fields[10])
+            if (x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > width or y + h > height
+                    or not math.isfinite(confidence) or not 0 <= confidence <= 100):
+                raise ValueError("invalid OCR word geometry")
+            ET.SubElement(page, f"{NS}word", {
+                "xMin": str(x / scale), "yMin": str(y / scale),
+                "xMax": str((x + w) / scale), "yMax": str((y + h) / scale),
+                "confidence": str(confidence),
+            }).text = fields[11]
+    return root
 
 
 def box(word):
@@ -90,14 +172,17 @@ def page_rows(page, bounds, top, bottom, remaining, infer_headers=None):
             continue
         if x0 < bounds[0] or x1 > bounds[-1] or y0 < top or y1 > bottom:
             raise ValueError("word intersects a table boundary")
+        if page.attrib.get("ocr") == "yes" and float(word.attrib["confidence"]) < OCR_MIN_CONFIDENCE:
+            raise ValueError("low-confidence OCR inside the table")
         text = word.text or ""
         if not text.strip() or "\ufffd" in text:
             raise ValueError("unusable table text")
         cells.append((y0, x0, x1, text))
     rows = []
     anchor = -math.inf
+    tolerance = OCR_ROW_TOLERANCE if page.attrib.get("ocr") == "yes" else ROW_TOLERANCE
     for token in sorted(cells):
-        if token[0] - anchor > ROW_TOLERANCE:
+        if token[0] - anchor > tolerance:
             rows.append([])
             anchor = token[0]
         rows[-1].append(token)
@@ -154,6 +239,8 @@ def main():
     parser.add_argument("--format", choices=("html", "markdown", "csv"), required=True)
     parser.add_argument("--join-pages", action="store_true",
                         help="assert that the selected regions are one continued table")
+    parser.add_argument("--ocr-english", action="store_true",
+                        help="render up to eight pages and recognize English text locally")
     args = parser.parse_args()
     infer = args.infer_columns is not None
     bounds = args.infer_columns if infer else args.columns
@@ -168,7 +255,8 @@ def main():
     try:
         pdf = sys.stdin.buffer.read(INPUT_BYTES + 1)
         result = convert(
-            extract_xml(pdf), bounds, args.top, args.bottom, args.header,
+            ocr_xml(pdf) if args.ocr_english else extract_xml(pdf),
+            bounds, args.top, args.bottom, args.header,
             args.format, args.join_pages, infer,
         )
         payload = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()

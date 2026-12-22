@@ -1,10 +1,13 @@
 """Exercise actual generated PDF bytes through Poppler and the compiled Rust CLI."""
 import json
 import os
+import runpy
 from pathlib import Path
 import subprocess
 import sys
 import unittest
+import zlib
+import xml.etree.ElementTree as ET
 
 HERE = Path(__file__).resolve().parent
 ADAPTER = HERE.parent / "pdf_table_fragments.py"
@@ -26,6 +29,10 @@ def fixture(rows_by_page):
         )
         stream = "".join(f"BT /F1 12 Tf {x} {300-y} Td ({text}) Tj ET\n" for x, y, text in entries).encode()
         objects.append(f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"endstream")
+    return pack_pdf(objects)
+
+
+def pack_pdf(objects):
     pdf = bytearray(b"%PDF-1.4\n")
     offsets = [0]
     for i, obj in enumerate(objects, start=1):
@@ -39,6 +46,37 @@ def fixture(rows_by_page):
     return bytes(pdf)
 
 
+def scanned_fixture(rows_by_page):
+    """Re-embed rasterized page pixels in a PDF with no text objects."""
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        (f"<< /Type /Pages /Count {len(rows_by_page)} /Kids ["
+         + " ".join(f"{3 + 3*i} 0 R" for i in range(len(rows_by_page))) + "] >>").encode(),
+    ]
+    for i, entries in enumerate(rows_by_page):
+        image_id, content_id = 4 + 3*i, 5 + 3*i
+        raster = subprocess.run(
+            ["/usr/bin/pdftoppm", "-r", "216", "-singlefile", "-"],
+            input=fixture([entries]), capture_output=True, check=True, timeout=8,
+        ).stdout
+        magic, dims, depth, pixels = raster.split(b"\n", 3)
+        width, height = map(int, dims.split())
+        assert magic == b"P6" and depth == b"255" and len(pixels) == width * height * 3
+        data = zlib.compress(pixels)
+        objects.append(
+            (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] "
+             f"/Resources << /XObject << /Im0 {image_id} 0 R >> >> /Contents {content_id} 0 R >>").encode()
+        )
+        objects.append(
+            (f"<< /Type /XObject /Subtype /Image /Width {width} /Height {height} "
+             f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {len(data)} >>\nstream\n").encode()
+            + data + b"\nendstream"
+        )
+        stream = b"q 300 0 0 300 0 0 cm /Im0 Do Q\n"
+        objects.append(f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"endstream")
+    return pack_pdf(objects)
+
+
 HEADER = [(25, 50, "Account"), (160, 50, "Total")]
 FIRST = HEADER + [(25, 85, "North Unit"), (160, 85, "12"), (25, 140, "Outside")]
 SECOND = HEADER + [(25, 85, "South"), (160, 85, "8")]
@@ -50,7 +88,7 @@ class PdfTableTests(unittest.TestCase):
     def adapter(self, source, args=ARGS, join=True):
         return subprocess.run(
             [sys.executable, str(ADAPTER), *args, *(["--join-pages"] if join else [])],
-            input=source, capture_output=True, timeout=12,
+            input=source, capture_output=True, timeout=65,
         )
 
     def render(self, source, join=True, args=ARGS):
@@ -106,6 +144,43 @@ class PdfTableTests(unittest.TestCase):
                 result = self.adapter(fixture([FIRST, entries]), args)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, b"")
+
+
+    def test_scanned_pdf_is_ocr_extracted_and_stitched_through_rust(self):
+        first = HEADER + [(25, 85, "North"), (160, 85, "120")]
+        second = HEADER + [(25, 85, "South"), (160, 85, "800")]
+        pdf = scanned_fixture([first, second])
+        # No text layer exists: the digital-only adapter must refuse it.
+        digital = self.adapter(pdf)
+        self.assertNotEqual(digital.returncode, 0)
+        self.assertEqual(digital.stdout, b"")
+        table, = self.render(pdf, args=[*ARGS, "--ocr-english"])
+        self.assertEqual((table["first_page"], table["last_page"]), (1, 2))
+        self.assertEqual(table["content"], '"Account","Total"\r\n"North","120"\r\n"South","800"\r\n')
+
+    def test_ocr_missing_header_bad_pdf_and_page_budget_fail_closed(self):
+        for source in (scanned_fixture([[(25, 85, "North"), (160, 85, "120")]]),
+                       b"not a PDF", fixture([FIRST] * 9)):
+            with self.subTest(length=len(source)):
+                result = self.adapter(source, [*ARGS, "--ocr-english"])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+
+
+    def test_ocr_confidence_gate_rejects_detected_uncertain_text(self):
+        adapter = runpy.run_path(str(ADAPTER))
+        namespace = adapter["NS"]
+        page = ET.Element(f"{namespace}page", {"width": "300", "height": "300", "ocr": "yes"})
+        word = ET.SubElement(page, f"{namespace}word", {
+            "xMin": "25", "xMax": "70", "yMin": "40", "yMax": "50", "confidence": "59.9",
+        })
+        word.text = "Account"
+        with self.assertRaisesRegex(ValueError, "low-confidence"):
+            adapter["page_rows"](page, [20, 120, 240], 30, 105, 100)
+        word.set("confidence", "60")
+        rows, remaining = adapter["page_rows"](page, [20, 120, 240], 30, 105, 100)
+        self.assertEqual(rows, [["Account", ""]])
+        self.assertEqual(remaining, 99)
 
 
 if __name__ == "__main__":
