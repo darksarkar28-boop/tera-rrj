@@ -1,8 +1,8 @@
 //! Feature `R34-F49`: STEM LaTeX Equation & Chemical Diagram Parser (`ocr/stem-latex`).
 //!
-//! Uses zero-egress ONNX `unimernet` / `dots_ocr` models for equation block grouping, optional
-//! SMILES chemical diagram notation, SymPy/LaTeX balanced-brace structural validation, BLAKE3
-//! formula digesting, and `>0.96` BLEU SLA tracking.
+//! Legacy WAL metadata adapter only. Actual opt-in formula recognition and
+//! exact symbolic polynomial validation are provided by separate CPU CLIs.
+//! This service does not run a model, group blocks, verify SMILES or measure BLEU.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -111,7 +111,7 @@ pub fn has_balanced_braces(expr: &str) -> bool {
             _ => {}
         }
     }
-    depth == 0
+    depth == 0 && !escaped
 }
 
 fn compute_formula_digest(
@@ -123,26 +123,41 @@ fn compute_formula_digest(
     bleu_score: f64,
 ) -> String {
     blake3_hex(
-        format!(
-            "{tenant_id}:{document_id}:{onnx_model}:{latex_expression}:{}:{bleu_score:.4}",
-            smiles_notation.unwrap_or("")
-        )
-        .as_bytes(),
+        &serde_json::to_vec(&(
+            tenant_id,
+            document_id,
+            onnx_model,
+            latex_expression,
+            smiles_notation,
+            bleu_score,
+        ))
+        .unwrap_or_default(),
     )
+}
+
+fn metadata_only(response: &mut StemLatexResponse) {
+    response.status = if response.degraded_mode {
+        "metadata_only_degraded".into()
+    } else {
+        "metadata_only".into()
+    };
+    response.equation_block_grouped = false;
+    response.sla_met = false;
+    response.zero_egress_onnx = false;
 }
 
 pub fn validate_request(req: &StemLatexRequest) -> Result<(), KernelError> {
     if req.document_id.trim().is_empty() {
         return Err(KernelError::Validation("document_id is required".into()));
     }
-    if req.latex_expression.trim().is_empty() {
+    if req.latex_expression.trim().is_empty() || req.latex_expression.len() > 4096 {
         return Err(KernelError::Validation(
-            "latex_expression is required".into(),
+            "latex_expression must contain 1 to 4096 bytes".into(),
         ));
     }
     if !req.zero_egress_onnx {
         return Err(KernelError::Validation(
-            "zero_egress_onnx must be true for R34-F49 local ONNX compliance".into(),
+            "zero_egress_onnx must request local-only processing".into(),
         ));
     }
     let model_lower = req.onnx_model.trim().to_ascii_lowercase();
@@ -201,11 +216,7 @@ impl StemLatexService {
         let execution_plan = if let Some(dag) = &req.dag {
             compile_bounded_dag(dag)?.execution_order
         } else {
-            vec![
-                "equation_block_group".into(),
-                "onnx_latex_smiles_decode".into(),
-                "sympy_brace_sanity_check".into(),
-            ]
+            vec!["validate_metadata".into(), "record_metadata".into()]
         };
 
         let request_digest = blake3_hex(&serde_json::to_vec(&req).unwrap_or_default());
@@ -218,9 +229,9 @@ impl StemLatexService {
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
         let status = if degraded {
-            "degraded_offline_cpu".to_string()
+            "metadata_only_degraded".to_string()
         } else {
-            "completed".to_string()
+            "metadata_only".to_string()
         };
 
         let normalized_model = req.onnx_model.trim().to_ascii_lowercase();
@@ -235,8 +246,8 @@ impl StemLatexService {
         );
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, &id, idempotency_key);
-        chain.push("PARSED", "VALIDATED", &normalized_model);
-        chain.push("VALIDATED", &status, "zero_egress_onnx_verified");
+        chain.push("REQUESTED", "METADATA_RECORDED", &normalized_model);
+        chain.push("METADATA_RECORDED", &status, "not_inferred");
 
         let latency_ms = start.elapsed().as_millis() as u64;
         let response = StemLatexResponse {
@@ -250,10 +261,10 @@ impl StemLatexService {
             latex_expression: req.latex_expression,
             smiles_notation: req.smiles_notation,
             braces_balanced,
-            equation_block_grouped: req.equation_block_grouped,
+            equation_block_grouped: false,
             bleu_score: req.bleu_score,
-            sla_met: req.bleu_score > BLEU_SLA_THRESHOLD,
-            zero_egress_onnx: req.zero_egress_onnx,
+            sla_met: false,
+            zero_egress_onnx: false,
             formula_digest_blake3,
             degraded_mode: degraded,
             execution_plan,
@@ -298,6 +309,7 @@ impl StemLatexService {
         out.status = record.status;
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
+        metadata_only(&mut out);
         Ok((out, replayed))
     }
 
@@ -311,6 +323,7 @@ impl StemLatexService {
         out.status = record.status;
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
+        metadata_only(&mut out);
         Ok(out)
     }
 
@@ -325,6 +338,7 @@ impl StemLatexService {
                 out.status = rec.status;
                 out.audit_checksum = rec.audit_checksum;
                 out.updated_at_ms = rec.updated_at_ms;
+                metadata_only(&mut out);
                 Some(out)
             })
             .collect()
@@ -342,9 +356,9 @@ impl StemLatexService {
 
         let mut current = self.get(tenant_id, id)?;
         if let Some(expr) = req.latex_expression {
-            if expr.trim().is_empty() {
+            if expr.trim().is_empty() || expr.len() > 4096 {
                 return Err(KernelError::Validation(
-                    "latex_expression is required".into(),
+                    "latex_expression must contain 1 to 4096 bytes".into(),
                 ));
             }
             if !has_balanced_braces(&expr) {
@@ -362,17 +376,12 @@ impl StemLatexService {
                 ));
             }
             current.bleu_score = bleu;
-            current.sla_met = bleu > BLEU_SLA_THRESHOLD;
         }
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
         current.degraded_mode = degraded;
-        current.status = if degraded {
-            "degraded_offline_cpu".to_string()
-        } else {
-            "completed".to_string()
-        };
+        metadata_only(&mut current);
         current.formula_digest_blake3 = compute_formula_digest(
             tenant_id,
             &current.document_id,
@@ -460,22 +469,23 @@ mod tests {
     }
 
     #[test]
-    fn creates_stem_latex_block_meeting_bleu_sla() {
+    fn metadata_does_not_claim_model_execution_or_bleu() {
         let (_dir, svc, ledger, _) = make_service();
         let (resp, replayed) = svc.create("t1", "idem-1", valid_req()).unwrap();
         assert!(!replayed);
         assert_eq!(resp.feature_id, FEATURE_ID);
         assert_eq!(resp.onnx_model, "unimernet");
         assert!(resp.braces_balanced);
-        assert!(resp.equation_block_grouped);
-        assert!(resp.sla_met);
-        assert!(resp.zero_egress_onnx);
+        assert!(!resp.equation_block_grouped);
+        assert!(!resp.sla_met);
+        assert!(!resp.zero_egress_onnx);
+        assert_eq!(resp.status, "metadata_only");
         assert_eq!(resp.formula_digest_blake3.len(), 64);
         assert_eq!(ledger.tenant_total_units("t1"), 1);
     }
 
     #[test]
-    fn accepts_dots_ocr_and_enforces_strict_bleu_threshold() {
+    fn accepts_dots_ocr_metadata_without_measured_bleu() {
         let (_dir, svc, _, _) = make_service();
         let mut req = valid_req();
         req.onnx_model = "DOTS_OCR".into();
@@ -561,6 +571,7 @@ mod tests {
         escaped.latex_expression = r"\{ x \mid x > 0 \}".into();
         let (resp, _) = svc.create("t1", "i-brace-ok", escaped).unwrap();
         assert!(resp.braces_balanced);
+        assert!(!has_balanced_braces("x+\\"));
     }
 
     #[test]
@@ -571,6 +582,8 @@ mod tests {
         assert!(!r1);
         assert!(r2);
         assert_eq!(a.id, b.id);
+        assert!(!b.sla_met);
+        assert!(!b.zero_egress_onnx);
         assert_eq!(ledger.tenant_total_units("t1"), 1);
 
         let mut mod_req = valid_req();
@@ -634,7 +647,7 @@ mod tests {
         resilience.set_tenant_degraded("t1", true);
         let (resp, _) = svc.create("t1", "i-deg", valid_req()).unwrap();
         assert!(resp.degraded_mode);
-        assert_eq!(resp.status, "degraded_offline_cpu");
+        assert_eq!(resp.status, "metadata_only_degraded");
     }
 
     #[test]

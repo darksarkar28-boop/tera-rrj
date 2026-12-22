@@ -1,0 +1,40 @@
+name: R34-F49 Local Formula Recognition
+on:
+  pull_request:
+    paths:
+      - 'ocr/stem-latex/**'
+      - '.github/workflows/r34-f49-formula-cpu.yml'
+  push:
+    branches: [feat/r34-f49-stem-latex]
+    paths:
+      - 'ocr/stem-latex/**'
+      - '.github/workflows/r34-f49-formula-cpu.yml'
+permissions:
+  contents: read
+jobs:
+  formula-cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install hash-pinned CPU model and symbolic dependencies
+        run: |
+          python -m pip install --target "$RUNNER_TEMP/f49-deps" --only-binary=:all: --require-hashes -r ocr/stem-latex/requirements-formula.txt
+      - name: Provision official verified formula model
+        run: |
+          mkdir -p "$RUNNER_TEMP/f49-model"
+          cd "$RUNNER_TEMP/f49-model"
+          curl -fLsS --retry 2 --max-time 90 --max-filesize 504505 https://huggingface.co/PaddlePaddle/PP-FormulaNet-S/resolve/0572450e501be9eb1b1cdb7e00fccf4b22fab4df/inference.json -o inference.json
+          curl -fLsS --retry 2 --max-time 240 --max-filesize 231675001 https://huggingface.co/PaddlePaddle/PP-FormulaNet-S/resolve/0572450e501be9eb1b1cdb7e00fccf4b22fab4df/inference.pdiparams -o inference.pdiparams
+          curl -fLsS --retry 2 --max-time 90 --max-filesize 2244559 https://huggingface.co/PaddlePaddle/PP-FormulaNet-S/resolve/0572450e501be9eb1b1cdb7e00fccf4b22fab4df/inference.yml -o inference.yml
+          echo '2c8fc31a94d461a7325fe06e8cbaa5db6c5658c490f74d3d6116defe8c859d6f  inference.json' | sha256sum -c -
+          echo 'b6392296d16e2a9f414c0a751d7ccbd1bd9d8272b68aab72df1d3875f35a7489  inference.pdiparams' | sha256sum -c -
+          echo '08b21c2d255041008266b8fb947758e9731eafff191568af21da5a4b9c9dd5a0  inference.yml' | sha256sum -c -
+      - name: Verify actual CPU formula inference and independent math checks
+        run: |
+          PYTHONPATH="$RUNNER_TEMP/f49-deps" F49_MODELS="$RUNNER_TEMP/f49-model" python ocr/stem-latex/tests/test_formula.py -v
