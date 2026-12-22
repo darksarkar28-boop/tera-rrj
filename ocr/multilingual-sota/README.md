@@ -69,3 +69,53 @@ worker and reports measured CER. Its smoke thresholds detect a failed or
 unrelated recognizer, **not** the roadmap's <1.8% CER target. Model errors
 on real complex pages and rare ligatures, representative held-out
 corpora, lexicon beam search and the primary model pack remain outstanding.
+
+## Pinned PaddleOCR ONNX line recognition and real CPU fallback
+
+`recognize_line.py` is the opt-in primary router for **one upright text line**,
+not a full-page detector. It uses the official Apache-2.0
+[PaddlePaddle PP-OCRv6 small ONNX](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx)
+for Chinese (simplified and traditional), Japanese and English, and official
+PP-OCRv5 language heads for
+[Devanagari](https://huggingface.co/PaddlePaddle/devanagari_PP-OCRv5_mobile_rec_onnx),
+[Tamil](https://huggingface.co/PaddlePaddle/ta_PP-OCRv5_mobile_rec_onnx),
+[Arabic](https://huggingface.co/PaddlePaddle/arabic_PP-OCRv5_mobile_rec_onnx)
+(including attempted Urdu recognition) and
+[Korean](https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx).
+PP-OCRv6's official language set does not cover all these scripts. Explicit
+Hindi+English mixed lines use the Devanagari alphabet; unsupported mixes
+or Punjabi use the verified Tesseract fallback. The [upstream recognition
+processor](https://github.com/PaddlePaddle/PaddleX/blob/release/3.7/paddlex/inference/models/text_recognition/processors.py)
+specifies 48px height, aspect-preserving resize, zero padding and CTC
+decoding. This adapter uses a bounded grayscale ink crop, verifies model
+and character-dictionary config bytes before loading, and decodes the CTC
+probability tensor (including repeated character collapse and space).
+Arabic visual order is converted with the upstream bidi approach.
+
+Provision models and Python 3.12 x86-64 Linux wheels **before** inference:
+
+```sh
+python3.12 -m venv .onnx-venv
+.onnx-venv/bin/pip install --only-binary=:all: --require-hashes -r requirements-onnx.txt
+.onnx-venv/bin/python provision_onnx.py onnx-models
+.onnx-venv/bin/python recognize_line.py --onnx-models onnx-models --models models \
+  --language hin --language eng < line.pgm
+```
+
+The manifest pins each official model's full revision, ONNX SHA-256 and
+inference.yml SHA-256. ONNX Runtime executes only the verified binary bytes
+with the CPU provider, a 2 GiB address-space limit, 20 CPU seconds and
+25-second parent timeout. No runtime model download. Model integrity or
+partial-install faults do not silently fall back. A missing primary,
+unsupported language mix or uncertain/unavailable inference triggers the
+separately pinned Tesseract worker; response identifies the actual engine
+and fallback reason. Mean selected-token probability below 0.80 is an
+uncertainty heuristic, not independent accuracy evidence. Output text is
+not retained by this adapter; this does not constitute a hardened
+network-isolated deployment. No automatic page segmentation, R38/R39/R19/R24
+authentication, PaddleOCR-VL, Indic vLLM or lexicon beam search is implemented.
+
+The same ten synthetic fixtures now exercise all five primary ONNX model
+families and actual fallback, reporting independent CER. The measurements
+are not a substitute for representative held-out document evaluation or
+the roadmap's production acceptance target.

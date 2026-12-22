@@ -9,7 +9,7 @@ permissions:
 jobs:
   multilingual-fixtures:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,3 +31,13 @@ jobs:
       - name: Decode synthetic multilingual images and independently measure CER
         run: |
           RRJ_TESSDATA_DIR="$RUNNER_TEMP/rrj-f45-models" /usr/bin/python3 ocr/multilingual-sota/tests/test_local_recognition.py -v
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install hash-pinned ONNX runtime and provision official Paddle models
+        run: |
+          python -m pip install --target "$RUNNER_TEMP/rrj-f45-onnx-deps" --only-binary=:all: --require-hashes -r ocr/multilingual-sota/requirements-onnx.txt
+          python ocr/multilingual-sota/provision_onnx.py "$RUNNER_TEMP/rrj-f45-onnx"
+      - name: Exercise routed primary and fallback models against labeled images
+        run: |
+          PYTHONPATH="$RUNNER_TEMP/rrj-f45-onnx-deps" RRJ_ONNX_MODELS="$RUNNER_TEMP/rrj-f45-onnx" RRJ_TESSDATA_DIR="$RUNNER_TEMP/rrj-f45-models" python ocr/multilingual-sota/tests/test_onnx_line.py -v
