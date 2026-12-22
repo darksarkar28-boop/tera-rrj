@@ -1,0 +1,28 @@
+syntax = "proto3";
+package rrj.f50.v1;
+
+// Caller identity comes from verified authorization metadata, never a tenant field.
+service Batch {
+  rpc Submit(SubmitRequest) returns (SubmitReply);
+  rpc Status(StatusRequest) returns (JobStatus);
+  rpc Cancel(StatusRequest) returns (JobStatus);
+}
+message SubmitRequest {
+  string object_handle = 1;
+  string idempotency_key = 2;
+}
+message SubmitReply {
+  string job_id = 1;
+  bool replayed = 2;
+}
+message StatusRequest {
+  string job_id = 1;
+}
+message JobStatus {
+  string job_id = 1;
+  string state = 2;
+  uint32 total_pages = 3;
+  uint32 completed_pages = 4;
+  uint32 failed_pages = 5;
+  uint64 text_bytes = 6;
+}

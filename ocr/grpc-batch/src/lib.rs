@@ -1,8 +1,8 @@
 //! Feature `R34-F50`: High-Throughput gRPC & Async Batch Queue API (`ocr/grpc-batch`).
 //!
-//! Rust Tonic gRPC + Redis Streams / NATS JetStream + zero-copy HTTPS S3/R2 presigned streams,
-//! per-page isolated worker sandboxing for poison PDFs, 50% async batch discount tier, and
-//! `1,000pp parsed in <18s` SLA tracking.
+//! Legacy WAL request metadata only. The opt-in local Tonic/Redis Streams
+//! execution path is separate; this service does not fetch URLs, dispatch
+//! work, verify worker isolation or establish measured throughput or billing.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -92,34 +92,50 @@ fn blake3_hex(bytes: &[u8]) -> String {
     hex::encode(blake3::hash(bytes).as_bytes())
 }
 
-fn validate_presigned_https_url(url: &str) -> Result<(), KernelError> {
-    let trimmed = url.trim();
-    if !trimmed.starts_with("https://") {
-        return Err(KernelError::Validation(
-            "presigned_source_url must use https://".into(),
-        ));
+fn validate_presigned_https_url(input: &str) -> Result<(), KernelError> {
+    let bad = || {
+        KernelError::Validation("invalid HTTPS source metadata; not a fetch authorization".into())
+    };
+    if input.len() > 4096 || input.trim() != input || input.chars().any(char::is_control) {
+        return Err(bad());
     }
-    let host_part = trimmed
-        .trim_start_matches("https://")
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let host = host_part.split(':').next().unwrap_or("");
-    if host.is_empty()
-        || host == "localhost"
-        || host == "127.0.0.1"
-        || host == "0.0.0.0"
-        || host == "169.254.169.254"
-        || host.starts_with("[::1]")
-        || host.ends_with(".internal")
-        || host.ends_with(".local")
+    let parsed = url::Url::parse(input).map_err(|_| bad())?;
+    let Some(url::Host::Domain(host)) = parsed.host() else {
+        return Err(bad());
+    };
+    let host = host.trim_end_matches('.');
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+        || parsed.port_or_known_default() != Some(443)
+        || !host.contains('.')
+        || [".local", ".internal", ".localhost"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
     {
-        return Err(KernelError::Validation(
-            "presigned_source_url host is blocked by SSRF policy".into(),
-        ));
+        return Err(bad());
     }
+    // This is structural validation only. No network access is made here,
+    // and the execution API accepts only operator-registered object handles.
     Ok(())
+}
+
+fn throughput_ok(value: f64) -> bool {
+    value.is_finite() && (0.001..=1_000_000.0).contains(&value)
+}
+
+fn metadata_only(response: &mut GrpcBatchResponse) {
+    response.status = if response.degraded_mode {
+        "metadata_only_degraded".into()
+    } else {
+        "metadata_only".into()
+    };
+    response.transport_mode = "metadata_only".into();
+    response.sla_met = false;
+    response.batch_discount_pct = 0;
+    response.per_page_isolation = false;
+    response.zero_copy_s3_stream = false;
 }
 
 pub fn validate_request(req: &GrpcBatchRequest) -> Result<(), KernelError> {
@@ -143,9 +159,9 @@ pub fn validate_request(req: &GrpcBatchRequest) -> Result<(), KernelError> {
             "worker_concurrency must be within 1..=4096".into(),
         ));
     }
-    if !req.throughput_pages_per_sec.is_finite() || req.throughput_pages_per_sec <= 0.0 {
+    if !throughput_ok(req.throughput_pages_per_sec) {
         return Err(KernelError::Validation(
-            "throughput_pages_per_sec must be positive".into(),
+            "throughput_pages_per_sec metadata must be within 0.001..=1000000".into(),
         ));
     }
     if !req.per_page_isolation {
@@ -197,11 +213,7 @@ impl GrpcBatchService {
         let execution_plan = if let Some(dag) = &req.dag {
             compile_bounded_dag(dag)?.execution_order
         } else {
-            vec![
-                "s3_presigned_zero_copy_ingest".into(),
-                "tonic_grpc_page_worker_fanout".into(),
-                "poison_page_isolate_aggregate".into(),
-            ]
+            vec!["validate_metadata".into(), "record_metadata".into()]
         };
 
         let request_digest = blake3_hex(&serde_json::to_vec(&req).unwrap_or_default());
@@ -213,36 +225,32 @@ impl GrpcBatchService {
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
-        let transport_mode = if degraded {
-            "local_wal_async_spool_fallback".to_string()
-        } else {
-            format!("tonic_grpc_{}", req.queue_broker)
-        };
+        let transport_mode = "metadata_only".to_string();
         let status = if degraded {
-            "degraded_local_spool".to_string()
+            "metadata_only_degraded".to_string()
         } else {
-            "queued_streaming".to_string()
+            "metadata_only".to_string()
         };
 
         let estimated_1000p_secs =
             ((1000.0 / req.throughput_pages_per_sec) * 100.0).round() / 100.0;
-        let sla_met = estimated_1000p_secs < BATCH_SLA_1000P_SECS;
+        let sla_met = false;
 
         let batch_digest_blake3 = blake3_hex(
-            format!(
-                "{}:{}:{}:{}:{}",
+            &serde_json::to_vec(&(
                 tenant_id,
-                req.batch_name,
-                req.queue_broker,
+                &req.batch_name,
+                &req.queue_broker,
                 req.total_pages,
-                req.worker_concurrency
-            )
-            .as_bytes(),
+                req.worker_concurrency,
+                &request_digest,
+            ))
+            .unwrap_or_default(),
         );
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, &id, idempotency_key);
-        chain.push("ADMITTED", "DISPATCHED", &transport_mode);
-        chain.push("DISPATCHED", &status, "per_page_isolation_active");
+        chain.push("REQUESTED", "METADATA_RECORDED", &transport_mode);
+        chain.push("METADATA_RECORDED", &status, "not_dispatched");
 
         let latency_ms = start.elapsed().as_millis() as u64;
         let response = GrpcBatchResponse {
@@ -258,9 +266,9 @@ impl GrpcBatchService {
             worker_concurrency: req.worker_concurrency,
             throughput_pages_per_sec: req.throughput_pages_per_sec,
             estimated_1000p_secs,
-            batch_discount_pct: 50,
-            per_page_isolation: req.per_page_isolation,
-            zero_copy_s3_stream: req.zero_copy_s3_stream,
+            batch_discount_pct: 0,
+            per_page_isolation: false,
+            zero_copy_s3_stream: false,
             sla_met,
             batch_digest_blake3,
             degraded_mode: degraded,
@@ -306,6 +314,7 @@ impl GrpcBatchService {
         out.status = record.status;
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
+        metadata_only(&mut out);
         Ok((out, replayed))
     }
 
@@ -319,6 +328,7 @@ impl GrpcBatchService {
         out.status = record.status;
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
+        metadata_only(&mut out);
         Ok(out)
     }
 
@@ -333,6 +343,7 @@ impl GrpcBatchService {
                 out.status = rec.status;
                 out.audit_checksum = rec.audit_checksum;
                 out.updated_at_ms = rec.updated_at_ms;
+                metadata_only(&mut out);
                 Some(out)
             })
             .collect()
@@ -358,27 +369,22 @@ impl GrpcBatchService {
             current.worker_concurrency = conc;
         }
         if let Some(tps) = req.throughput_pages_per_sec {
-            if !tps.is_finite() || tps <= 0.0 {
+            if !throughput_ok(tps) {
                 return Err(KernelError::Validation(
-                    "throughput_pages_per_sec must be positive".into(),
+                    "throughput_pages_per_sec metadata must be within 0.001..=1000000".into(),
                 ));
             }
             current.throughput_pages_per_sec = tps;
             current.estimated_1000p_secs = ((1000.0 / tps) * 100.0).round() / 100.0;
-            current.sla_met = current.estimated_1000p_secs < BATCH_SLA_1000P_SECS;
         }
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
         current.degraded_mode = degraded;
-        current.status = if degraded {
-            "degraded_local_spool".to_string()
-        } else {
-            "queued_streaming".to_string()
-        };
+        metadata_only(&mut current);
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, id, &current.audit_checksum);
-        chain.push("UPDATED", &current.status, "worker_pool_scaled");
+        chain.push("UPDATED", &current.status, "metadata_updated");
         current.audit_checksum = chain.head().to_string();
         current.latency_ms = start.elapsed().as_millis() as u64;
         current.updated_at_ms = ts;
@@ -456,12 +462,15 @@ mod tests {
     }
 
     #[test]
-    fn creates_grpc_batch_meeting_18s_sla() {
+    fn metadata_estimate_cannot_certify_sla_or_discount() {
         let (_dir, svc, ledger, _) = make_service();
         let (resp, replayed) = svc.create("t1", "idem-1", valid_req()).unwrap();
         assert!(!replayed);
-        assert!(resp.sla_met);
-        assert_eq!(resp.batch_discount_pct, 50);
+        assert!(!resp.sla_met);
+        assert!(!resp.per_page_isolation);
+        assert!(!resp.zero_copy_s3_stream);
+        assert_eq!(resp.status, "metadata_only");
+        assert_eq!(resp.batch_discount_pct, 0);
         assert!(resp.estimated_1000p_secs < 18.0);
         assert_eq!(resp.batch_digest_blake3.len(), 64);
         assert_eq!(ledger.tenant_total_units("t1"), 1);
@@ -476,6 +485,23 @@ mod tests {
             svc.create("t1", "i-ssrf", ssrf),
             Err(KernelError::Validation(_))
         ));
+
+        for url in [
+            "https://user@public.example/a",
+            "https://127.0.0.2/a",
+            "https://2130706433/a",
+            "https://[::1]/a",
+            "https://x.internal/a",
+            "https://public.example:444/a",
+            "http://public.example/a",
+        ] {
+            let mut bad = valid_req();
+            bad.presigned_source_url = url.into();
+            assert!(validate_request(&bad).is_err());
+        }
+        let mut tiny = valid_req();
+        tiny.throughput_pages_per_sec = f64::MIN_POSITIVE;
+        assert!(validate_request(&tiny).is_err());
 
         let mut no_iso = valid_req();
         no_iso.per_page_isolation = false;
@@ -545,12 +571,13 @@ mod tests {
     }
 
     #[test]
-    fn degraded_mode_falls_back_to_local_wal_spool() {
+    fn degraded_mode_is_metadata_only() {
         let (_dir, svc, _, resilience) = make_service();
         resilience.set_tenant_degraded("t1", true);
         let (resp, _) = svc.create("t1", "i-deg", valid_req()).unwrap();
         assert!(resp.degraded_mode);
-        assert_eq!(resp.transport_mode, "local_wal_async_spool_fallback");
+        assert_eq!(resp.transport_mode, "metadata_only");
+        assert_eq!(resp.status, "metadata_only_degraded");
     }
 
     #[test]
@@ -601,3 +628,6 @@ mod tests {
         assert_eq!(ledger.tenant_total_units("t1"), 1);
     }
 }
+
+#[cfg(feature = "transport")]
+pub mod transport;
