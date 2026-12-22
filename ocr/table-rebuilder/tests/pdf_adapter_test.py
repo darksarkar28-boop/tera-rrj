@@ -57,7 +57,7 @@ def scanned_fixture(rows_by_page):
         image_id, content_id = 4 + 3*i, 5 + 3*i
         raster = subprocess.run(
             ["/usr/bin/pdftoppm", "-r", "216", "-singlefile", "-"],
-            input=fixture([entries]), capture_output=True, check=True, timeout=8,
+            input=fixture([entries]), capture_output=True, check=True, timeout=20,
         ).stdout
         magic, dims, depth, pixels = raster.split(b"\n", 3)
         width, height = map(int, dims.split())
@@ -181,6 +181,42 @@ class PdfTableTests(unittest.TestCase):
         rows, remaining = adapter["page_rows"](page, [20, 120, 240], 30, 105, 100)
         self.assertEqual(rows, [["Account", ""]])
         self.assertEqual(remaining, 99)
+
+
+    def test_auto_region_finds_shifted_table_and_ignores_separated_title_footer(self):
+        first = [(25, 20, "Statement")] + HEADER + [
+            (25, 85, "North"), (160, 85, "120"),
+            (25, 115, "East"), (160, 115, "300"), (25, 180, "Footer")
+        ]
+        second = [(25, 25, "Continuation"), (25, 70, "Account"), (135, 70, "Total"),
+                  (25, 105, "South"), (135, 105, "800"), (25, 180, "Footer")]
+        args = ["--auto-region", "--header", "Account", "--header", "Total", "--format", "csv"]
+        table, = self.render(fixture([first, second]), args=args)
+        self.assertEqual(table["content"], '"Account","Total"\r\n"North","120"\r\n"East","300"\r\n"South","800"\r\n')
+
+    def test_auto_region_rejects_duplicate_headers_and_ambiguous_nearby_rows(self):
+        args = ["--auto-region", "--header", "Account", "--header", "Total", "--format", "csv"]
+        for entries in (
+            FIRST + [(25, 170, "Account"), (160, 170, "Total"), (25, 205, "North"), (160, 205, "120")],
+            HEADER + [(25, 85, "North"), (160, 85, "120"), (25, 110, "Unaligned")],
+            HEADER + [(25, 150, "North"), (160, 150, "120")],
+            HEADER + [(25, 85, "North"), (160, 85, "120"), (25, 170, "South"), (160, 170, "800")],
+        ):
+            with self.subTest(entries=entries):
+                result = self.adapter(fixture([FIRST, entries]), args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+
+    def test_auto_region_from_image_only_pdf(self):
+        first = [(25, 20, "Statement")] + HEADER + [
+            (25, 85, "North"), (160, 85, "120"), (25, 170, "Footer")
+        ]
+        second = HEADER + [(25, 85, "South"), (160, 85, "800")]
+        pdf = scanned_fixture([first, second])
+        args = ["--auto-region", "--header", "Account", "--header", "Total",
+                "--format", "csv", "--ocr-english"]
+        table, = self.render(pdf, args=args)
+        self.assertEqual(table["content"], '"Account","Total"\r\n"North","120"\r\n"South","800"\r\n')
 
 
 if __name__ == "__main__":

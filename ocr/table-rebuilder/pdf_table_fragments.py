@@ -158,6 +158,72 @@ def infer_bounds(rows, headers, outer):
     return [*bounds, outer[-1]]
 
 
+def collect_rows(cells, tolerance):
+    rows = []
+    anchor = -math.inf
+    for token in sorted(cells):
+        if token[0] - anchor > tolerance:
+            rows.append([])
+            anchor = token[0]
+        rows[-1].append(token)
+    for row in rows:
+        row.sort(key=lambda token: token[1])
+    return rows
+
+
+def locate_region(page, headers, remaining):
+    """Find a single regular table block anchored by the exact header row."""
+    cells = []
+    for word in page.iter(f"{NS}word"):
+        if len(cells) >= remaining:
+            raise ValueError("PDF word limit exceeded")
+        x0, y0, x1, y1 = box(word)
+        cells.append((y0, x0, x1, word.text or "", y1))
+    tolerance = OCR_ROW_TOLERANCE if page.attrib.get("ocr") == "yes" else ROW_TOLERANCE
+    rows = collect_rows(cells, tolerance)
+    expected = [word for header in headers for word in header.split()]
+    matches = [i for i, row in enumerate(rows) if [token[3] for token in row] == expected]
+    if len(matches) != 1:
+        raise ValueError("expected a unique complete table header")
+    index = matches[0]
+    if index + 1 == len(rows):
+        raise ValueError("table header has no following body")
+    # Delimit one regular row block. Ambiguous adjacent lines are not silently
+    # skipped. A larger vertical gap separates the table from other page text.
+    def row_top(row):
+        return min(token[0] for token in row)
+
+    pitch = row_top(rows[index + 1]) - row_top(rows[index])
+    if not 10 <= pitch <= 48:
+        raise ValueError("unsupported first table row spacing")
+    selected = [rows[index], rows[index + 1]]
+    end_index = index + 2
+    for row in rows[end_index:]:
+        gap = row_top(row) - row_top(selected[-1])
+        if gap > min(60, pitch * 1.4):
+            break
+        if gap < pitch * 0.5:
+            raise ValueError("ambiguous row spacing in table")
+        selected.append(row)
+        end_index += 1
+    tokens = [token for row in selected for token in row]
+    outer = [min(token[1] for token in tokens), max(token[2] for token in tokens)]
+    top = min(token[0] for token in tokens)
+    bottom = max(token[4] for token in tokens)
+    separators = infer_bounds(selected, headers, outer)
+    # If rows after the apparent gap still populate all the inferred columns,
+    # the gap may be inside the table. Refuse rather than truncate those rows.
+    for row in rows[end_index:]:
+        populated = set()
+        for _, left, right, _, _ in row:
+            col = bisect_right(separators, left) - 1
+            if 0 <= col < len(headers) and right <= separators[col + 1]:
+                populated.add(col)
+        if len(populated) == len(headers):
+            raise ValueError("a later aligned row makes the table end ambiguous")
+    return outer, top, bottom
+
+
 def page_rows(page, bounds, top, bottom, remaining, infer_headers=None):
     width, height = (float(page.attrib[key]) for key in ("width", "height"))
     if not all(map(math.isfinite, (width, height))) or bounds[-1] > width or bottom > height:
@@ -178,16 +244,8 @@ def page_rows(page, bounds, top, bottom, remaining, infer_headers=None):
         if not text.strip() or "\ufffd" in text:
             raise ValueError("unusable table text")
         cells.append((y0, x0, x1, text))
-    rows = []
-    anchor = -math.inf
     tolerance = OCR_ROW_TOLERANCE if page.attrib.get("ocr") == "yes" else ROW_TOLERANCE
-    for token in sorted(cells):
-        if token[0] - anchor > tolerance:
-            rows.append([])
-            anchor = token[0]
-        rows[-1].append(token)
-    for row in rows:
-        row.sort(key=lambda token: token[1])
+    rows = collect_rows(cells, tolerance)
     if infer_headers is not None:
         bounds = infer_bounds(rows, infer_headers, bounds)
     table = []
@@ -206,7 +264,7 @@ def page_rows(page, bounds, top, bottom, remaining, infer_headers=None):
     return table, remaining
 
 
-def convert(root, bounds, top, bottom, headers, output_format, join_pages, infer):
+def convert(root, bounds, top, bottom, headers, output_format, join_pages, infer, auto=False):
     pages = list(root.iter(f"{NS}page"))
     if not 0 < len(pages) <= PAGES:
         raise ValueError("unsupported PDF page count")
@@ -214,7 +272,15 @@ def convert(root, bounds, top, bottom, headers, output_format, join_pages, infer
     remaining = WORDS
     slots = 0
     for number, page in enumerate(pages, start=1):
-        rows, remaining = page_rows(page, bounds, top, bottom, remaining, headers if infer else None)
+        if auto:
+            page_bounds, page_top, page_bottom = locate_region(page, headers, remaining)
+        else:
+            page_bounds, page_top, page_bottom = bounds, top, bottom
+        rows, remaining = page_rows(
+            page, page_bounds, page_top, page_bottom, remaining, headers if infer or auto else None,
+        )
+        if auto and any(not cell for row in rows[1:] for cell in row):
+            raise ValueError("automatic table region has incomplete or ambiguous rows")
         if not rows or rows[0] != headers or len(rows) < 2:
             raise ValueError("expected table header and body on every page")
         slots += len(headers) * len(rows)
@@ -233,8 +299,10 @@ def main():
                       help="ordered PDF point boundaries: left, separators, right")
     mode.add_argument("--infer-columns", type=float, nargs=2, metavar=("LEFT", "RIGHT"),
                       help="infer unique aligned whitespace gaps between known column headers")
-    parser.add_argument("--top", type=float, required=True)
-    parser.add_argument("--bottom", type=float, required=True)
+    mode.add_argument("--auto-region", action="store_true",
+                      help="find one regular full-width table block per page by exact header")
+    parser.add_argument("--top", type=float)
+    parser.add_argument("--bottom", type=float)
     parser.add_argument("--header", action="append", required=True)
     parser.add_argument("--format", choices=("html", "markdown", "csv"), required=True)
     parser.add_argument("--join-pages", action="store_true",
@@ -242,22 +310,28 @@ def main():
     parser.add_argument("--ocr-english", action="store_true",
                         help="render up to eight pages and recognize English text locally")
     args = parser.parse_args()
+    auto = args.auto_region
     infer = args.infer_columns is not None
     bounds = args.infer_columns if infer else args.columns
-    min_headers = 2 if infer else 1
-    if (not 2 <= len(bounds) <= 65 or not min_headers <= len(args.header) <= 64
-            or (not infer and len(args.header) != len(bounds) - 1)
-            or any(not header.strip() for header in args.header)
-            or not all(map(math.isfinite, [*bounds, args.top, args.bottom]))
-            or bounds[0] < 0 or not 0 <= args.top < args.bottom
-            or any(a >= b for a, b in zip(bounds, bounds[1:]))):
+    min_headers = 2 if infer or auto else 1
+    if not min_headers <= len(args.header) <= 64 or any(not header.strip() for header in args.header):
+        parser.error("invalid table headers")
+    if auto:
+        if args.top is not None or args.bottom is not None:
+            parser.error("as a separate mode, --auto-region does not accept --top or --bottom")
+    elif (not 2 <= len(bounds) <= 65
+          or (not infer and len(args.header) != len(bounds) - 1)
+          or args.top is None or args.bottom is None
+          or not all(map(math.isfinite, [*bounds, args.top, args.bottom]))
+          or bounds[0] < 0 or not 0 <= args.top < args.bottom
+          or any(a >= b for a, b in zip(bounds, bounds[1:]))):
         parser.error("invalid table region or headers")
     try:
         pdf = sys.stdin.buffer.read(INPUT_BYTES + 1)
         result = convert(
             ocr_xml(pdf) if args.ocr_english else extract_xml(pdf),
             bounds, args.top, args.bottom, args.header,
-            args.format, args.join_pages, infer,
+            args.format, args.join_pages, infer, auto,
         )
         payload = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()
         if len(payload) > REQUEST_BYTES:

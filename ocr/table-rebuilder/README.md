@@ -23,7 +23,7 @@ positions blank. CSV prefixes spreadsheet-like formulas with a literal quote.
 The CLI caps input at 512 KiB and enforces page, column, slot, and text budgets.
 It opens no files, sends no requests, and stores no records; its caller owns
 the input and output lifecycle. This is not the legacy WAL service or a hosted
-OCR route. Automatically locating the table region, detecting split cells
+OCR route. Recognizing arbitrary or multiple table regions, detecting split cells
 without upstream markers, authenticating the route, and evaluating TEDS against
 labeled documents remain separate acceptance work.
 
@@ -61,7 +61,30 @@ command above for a local raster/OCR pass at 216 DPI. It supports up to eight
 pages, converts word rectangles back into PDF points, and rejects a detected
 word in the selected region if its confidence is below 60. The OCR stage is
 bounded by image size, text/word count and a total processing deadline. No
-named raster files are created. The table area and header remain required;
+named raster files are created. The expected header remains required; a configured region or automatic mode is needed;
 OCR confidence is not an accuracy guarantee, and faint or missing text
 may not be detected. This does not infer merged-cell spans, support other
 languages, or establish a secure hosted OCR service.
+
+## Header-guided automatic table region
+
+Use `--auto-region` instead of `--columns`/`--infer-columns` and
+omit `--top` and `--bottom`. Supply two or more exact column header labels.
+For example:
+
+```bash
+set -o pipefail
+python3 ocr/table-rebuilder/pdf_table_fragments.py \
+  --auto-region --header Account --header Total --format csv --join-pages < input.pdf |
+  cargo run --quiet --locked --manifest-path ocr/table-rebuilder/Cargo.toml --bin rebuild-table
+```
+
+The adapter looks for one exact complete header line per page. It selects the
+immediately following regular row block, delimited by a clear vertical gap, and
+finds a shared whitespace separator between adjacent columns. Page locations
+may differ. It rejects duplicate header lines, missing/competing column gutters,
+irregularly close rows, blank cells in the selected body, and later aligned
+rows beyond the apparent end. It does not identify
+arbitrary headers, irregular/multiline cells, or semantic table endings; use
+manual region selection when the automatic constraints do not fit. This mode
+also works with the bounded English OCR adapter.
