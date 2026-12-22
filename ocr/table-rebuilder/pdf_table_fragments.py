@@ -11,6 +11,7 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
+
 INPUT_BYTES = 16 * 1024 * 1024
 XML_BYTES = 2 * 1024 * 1024
 REQUEST_BYTES = 512 * 1024
@@ -292,6 +293,41 @@ def convert(root, bounds, top, bottom, headers, output_format, join_pages, infer
     return {"format": output_format, "pages": result}
 
 
+def convert_ruled(pdf, root, bounds, top, bottom, headers, output_format, join_pages):
+    from ruled_grid import ruled_rows
+
+    pages = list(root.iter(f"{NS}page"))
+    if not 0 < len(pages) <= OCR_PAGES:
+        raise ValueError("unsupported ruled PDF page count")
+    result = []
+    remaining = WORDS
+    slots = 0
+    deadline = time.monotonic() + OCR_DEADLINE
+    for number, page in enumerate(pages, 1):
+        if bounds[-1] > float(page.attrib["width"]) or bottom > float(page.attrib["height"]):
+            raise ValueError("ruled table exceeds page dimensions")
+        image = capture(
+            ["/usr/bin/pdftoppm", "-gray", "-r", "144", "-f", str(number),
+             "-l", str(number), "-singlefile", "-"],
+            pdf, OCR_IMAGE_BYTES, min(12, deadline - time.monotonic()),
+        )
+        words = []
+        for word in page.iter(f"{NS}word"):
+            remaining -= 1
+            if remaining < 0:
+                raise ValueError("PDF word limit exceeded")
+            words.append((*box(word), word.text or ""))
+        rows = ruled_rows(image, bounds, top, bottom, words, collect_rows)
+        if [cell["text"] for cell in rows[0]] != headers or len(rows) < 2:
+            raise ValueError("expected unmerged table header and body on every page")
+        slots += len(headers) * len(rows)
+        if slots > 32768:
+            raise ValueError("table slot limit exceeded")
+        result.append({"page": number, "headers": headers, "rows": rows[1:],
+                       "continues_previous": join_pages and number > 1})
+    return {"format": output_format, "pages": result}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -309,7 +345,11 @@ def main():
                         help="assert that the selected regions are one continued table")
     parser.add_argument("--ocr-english", action="store_true",
                         help="render up to eight pages and recognize English text locally")
+    parser.add_argument("--ruled", action="store_true",
+                        help="infer body-cell spans from dark rules in a digital PDF")
     args = parser.parse_args()
+    if args.ruled and (args.columns is None or args.ocr_english):
+        parser.error("--ruled requires explicit --columns and digital PDF text")
     auto = args.auto_region
     infer = args.infer_columns is not None
     bounds = args.infer_columns if infer else args.columns
@@ -328,11 +368,15 @@ def main():
         parser.error("invalid table region or headers")
     try:
         pdf = sys.stdin.buffer.read(INPUT_BYTES + 1)
-        result = convert(
-            ocr_xml(pdf) if args.ocr_english else extract_xml(pdf),
-            bounds, args.top, args.bottom, args.header,
-            args.format, args.join_pages, infer, auto,
-        )
+        if args.ruled:
+            result = convert_ruled(pdf, extract_xml(pdf), bounds, args.top, args.bottom,
+                                   args.header, args.format, args.join_pages)
+        else:
+            result = convert(
+                ocr_xml(pdf) if args.ocr_english else extract_xml(pdf),
+                bounds, args.top, args.bottom, args.header,
+                args.format, args.join_pages, infer, auto,
+            )
         payload = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()
         if len(payload) > REQUEST_BYTES:
             raise ValueError("table request exceeds stitcher input limit")

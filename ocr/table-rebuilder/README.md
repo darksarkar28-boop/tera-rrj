@@ -127,3 +127,22 @@ independently specified reference HTML. These small fixtures test the evaluator
 and pipeline, not the roadmap's >97.5% target on representative financial/legal
 tables. Complex PDF layout, an approved labeled held-out corpus, and production
 integration are still required for an acceptance claim.
+
+## Explicit-region ruled digital tables
+
+Add `--ruled` to the explicit `--columns`, `--top`, `--bottom` digital
+PDF command. Columns and outer bounds must be known in PDF points.
+A bounded 144 DPI grayscale rendering identifies dark horizontal and
+vertical rule segments. Missing internal rules join adjacent atomic slots
+only when the component is rectangular and has no contradictory interior
+rules. Text is assigned from the digital PDF word boxes to the recovered
+cell rectangles, including multiline cells. The verified unmerged header
+is still required on each page. HTML preserves rowspan and colspan; CSV
+and Markdown put text at the span origin and leave covered slots empty.
+Ambiguous partial rules, open boundaries, nonrectangular components and
+words crossing cell boundaries fail without output.
+
+This opt-in mode supports up to eight digital pages with clean, axis-aligned
+rules. It does not discover column coordinates, infer cross-page split rows
+or handle irregular, faint, dashed or scanned ruling. It is not a general
+layout recognizer or proof of production table accuracy.

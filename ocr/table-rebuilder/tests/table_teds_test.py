@@ -104,6 +104,16 @@ class EndToEndLabeledTests(unittest.TestCase):
             {"page": 2, "continues_previous": True, "headers": ["Account", "Total"],
              "rows": [[{"text": "South"}, {"text": "800"}]]},
         ]}
+        ruled_entries = HEADER + [(25, 85, "Combined")]
+        ruled_edges = [(20, 30, 240, 30), (20, 65, 240, 65), (20, 105, 240, 105),
+                       (20, 30, 20, 105), (240, 30, 240, 105), (120, 30, 120, 65)]
+        ruled_pdf = fixture([ruled_entries], [ruled_edges])
+        ruled_args = ["--columns", "20", "120", "240", "--top", "30", "--bottom", "105",
+                      "--header", "Account", "--header", "Total", "--format", "html", "--ruled"]
+        ruled_request = subprocess.run([sys.executable, str(ADAPTER), *ruled_args],
+                                       input=ruled_pdf, capture_output=True, check=True, timeout=65)
+        expected_ruled = ("<table><thead><tr><td>Account</td><td>Total</td></tr></thead>"
+                          '<tbody><tr><td colspan="2">Combined</td></tr></tbody></table>')
         samples = [
             {"id": "digital-pdf", "reference": expected,
              "prediction": self.from_pdf(fixture([first, second]))},
@@ -111,9 +121,11 @@ class EndToEndLabeledTests(unittest.TestCase):
              "prediction": self.from_pdf(scanned_fixture([first, second]), True)},
             {"id": "structured-span", "reference": expected_span,
              "prediction": self.render(json.dumps(fragments).encode())},
+            {"id": "ruled-digital-pdf", "reference": expected_ruled,
+             "prediction": self.render(ruled_request.stdout)},
         ]
         report = evaluate(samples)
-        self.assertEqual(report["count"], 3)
+        self.assertEqual(report["count"], 4)
         self.assertEqual(report["mean"], 1.0)
         for row in report["samples"]:
             self.assertEqual(row["score"], 1.0, row["id"])

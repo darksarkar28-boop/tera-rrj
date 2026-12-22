@@ -14,7 +14,7 @@ ADAPTER = HERE.parent / "pdf_table_fragments.py"
 BIN = os.environ.get("RRJ_REBUILD_TABLE")
 
 
-def fixture(rows_by_page):
+def fixture(rows_by_page, rules=None):
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         (f"<< /Type /Pages /Count {len(rows_by_page)} /Kids ["
@@ -28,6 +28,11 @@ def fixture(rows_by_page):
              f"/Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>").encode()
         )
         stream = "".join(f"BT /F1 12 Tf {x} {300-y} Td ({text}) Tj ET\n" for x, y, text in entries).encode()
+        if rules is not None:
+            stream += ("1 w 0 G\n" + "".join(
+                f"{x0} {300-y0} m {x1} {300-y1} l S\n"
+                for x0, y0, x1, y1 in rules[i]
+            )).encode()
         objects.append(f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"endstream")
     return pack_pdf(objects)
 
@@ -98,6 +103,47 @@ class PdfTableTests(unittest.TestCase):
         rendered = subprocess.run([BIN], input=adapter.stdout, capture_output=True,
                                   check=True, timeout=10)
         return json.loads(rendered.stdout)
+
+    def test_ruled_pdf_infers_rowspan_and_colspan_from_marks(self):
+        # Three columns. The left body cell spans two rows and the top
+        # right cell spans two columns; neither span is passed as metadata.
+        headings = [(25, 50, "Group"), (105, 50, "Item"), (185, 50, "Total")]
+        entries = headings + [(25, 85, "Assets"), (105, 85, "Combined"),
+                              (105, 115, "Cash"), (185, 115, "12")]
+        second = headings + [(25, 85, "Other"), (105, 85, "Fund"), (185, 85, "8"),
+                             (25, 115, "More"), (105, 115, "Fund"), (185, 115, "4")]
+        outline = [(20, 30, 260, 30), (20, 65, 260, 65), (20, 130, 260, 130),
+                   (20, 30, 20, 130), (260, 30, 260, 130), (100, 30, 100, 130)]
+        ruled = outline + [(100, 100, 260, 100), (180, 30, 180, 65),
+                           (180, 100, 180, 130)]
+        normal = outline + [(20, 100, 260, 100), (180, 30, 180, 130)]
+        args = ["--columns", "20", "100", "180", "260", "--top", "30", "--bottom", "130",
+                "--header", "Group", "--header", "Item", "--header", "Total", "--format", "html",
+                "--ruled"]
+        table, = self.render(fixture([entries, second], [ruled, normal]), args=args)
+        self.assertEqual(table["content"], "<table><thead><tr><th>Group</th><th>Item</th>"
+                         "<th>Total</th></tr></thead><tbody><tr><td rowspan=\"2\">Assets</td>"
+                         "<td colspan=\"2\">Combined</td></tr><tr><td>Cash</td><td>12</td></tr>"
+                         "<tr><td>Other</td><td>Fund</td><td>8</td></tr>"
+                         "<tr><td>More</td><td>Fund</td><td>4</td></tr></tbody></table>")
+        csv_args = ["csv" if a == "html" else a for a in args]
+        csv_table, = self.render(fixture([entries, second], [ruled, normal]), args=csv_args)
+        self.assertEqual(csv_table["content"], '"Group","Item","Total"\r\n'
+                         '"Assets","Combined",""\r\n"","Cash","12"\r\n'
+                         '"Other","Fund","8"\r\n"More","Fund","4"\r\n')
+
+    def test_ruled_pdf_rejects_partial_rules_and_nonrectangular_spans(self):
+        args = [*ARGS[:-1], "html", "--ruled"]
+        outline = [(20, 30, 240, 30), (20, 65, 240, 65), (20, 105, 240, 105),
+                   (20, 30, 20, 105), (240, 30, 240, 105)]
+        for rules in (outline + [(120, 30, 120, 65), (120, 65, 120, 85)],
+                      outline[:-1] + [(120, 30, 120, 105)],
+                      outline + [(120, 30, 120, 65), (120, 85, 120, 105),
+                                 (120, 85, 240, 85)]):
+            with self.subTest(rules=rules):
+                result = self.adapter(fixture([FIRST], [rules]), args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
 
     def test_pdf_to_one_csv_passes_through_rust(self):
         table, = self.render(fixture([FIRST, SECOND]))
