@@ -1,0 +1,40 @@
+name: R34-F48 Local Handwriting Recognition
+on:
+  pull_request:
+    paths:
+      - 'ocr/htr-engine/**'
+      - '.github/workflows/r34-f48-local-htr.yml'
+  push:
+    branches: [feat/r34-f48-htr-engine]
+    paths:
+      - 'ocr/htr-engine/**'
+      - '.github/workflows/r34-f48-local-htr.yml'
+permissions:
+  contents: read
+jobs:
+  local-htr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install hash-pinned CPU wheels
+        run: |
+          python -m pip install --target "$RUNNER_TEMP/f48-deps" --only-binary=:all: --require-hashes -r ocr/htr-engine/requirements-onnx.txt
+      - name: Provision verified official model and synthetic fixture font
+        run: |
+          mkdir -p "$RUNNER_TEMP/f48-model"
+          cd "$RUNNER_TEMP/f48-model"
+          curl -fLsS --retry 2 --max-time 180 --max-filesize 84503027 https://huggingface.co/PaddlePaddle/PP-OCRv5_server_rec_onnx/resolve/b70df217f4fd99d14f970bad092cebe7d74cc4d1/inference.onnx -o inference.onnx
+          curl -fLsS --retry 2 --max-time 60 --max-filesize 148345 https://huggingface.co/PaddlePaddle/PP-OCRv5_server_rec_onnx/resolve/b70df217f4fd99d14f970bad092cebe7d74cc4d1/inference.yml -o inference.yml
+          curl -fLsS --retry 2 --max-time 60 'https://raw.githubusercontent.com/google/fonts/f8dc91f6f13564fd038c60c02e82f305be8c551d/ofl/dancingscript/DancingScript%5Bwght%5D.ttf' -o dancing-script.ttf
+          echo 'd9dc333c9c7b042c6dffb8e33d72b6f65c9c1d463d0a3c2f78174fea55e94752  inference.onnx' | sha256sum -c -
+          echo '2c719dba044c4e2228aef8ff92f5f575394d75d24c16de096a33b7cfd902f66d  inference.yml' | sha256sum -c -
+          echo '21808625578fe8d8cd10cb684be546dca077b27cd03a53a2f1ec11dc743c924c  dancing-script.ttf' | sha256sum -c -
+      - name: Run real CPU inference and independent synthetic WER
+        run: |
+          PYTHONPATH="$RUNNER_TEMP/f48-deps" F48_MODELS="$RUNNER_TEMP/f48-model" F48_CURSIVE_FONT="$RUNNER_TEMP/f48-model/dancing-script.ttf" python ocr/htr-engine/tests/test_htr.py -v

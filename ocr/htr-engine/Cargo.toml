@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/darksarkar28-boop/tera-rrj"
-description = "Feature R34-F48: Handwritten Clinical, Legal & Form HTR Engine (HIPAA VPC-local olmocr-2 / vlm-htr-apache2)"
+description = "Feature R34-F48: Handwritten Clinical, Legal & Form HTR Engine (metadata adapter; independent local CPU CLI)"
 
 [dependencies]
 blake3 = "1"

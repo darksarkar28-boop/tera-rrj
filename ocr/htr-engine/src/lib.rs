@@ -1,9 +1,8 @@
 //! Feature `R34-F48`: Handwritten Clinical, Legal & Form HTR Engine (`ocr/htr-engine`).
 //!
-//! Provides HIPAA VPC-local handwritten text recognition using allowlisted Apache-2.0 models
-//! (`olmocr-2`, `vlm-htr-apache2`) and domain lexicons (`clinical_rx`, `legal_signed`,
-//! `rural_form`), with `<4.5%` WER SLA tracking and automatic HITL flagging when confidence
-//! drops below `0.75` or WER reaches `4.5%`.
+//! Legacy WAL metadata records only. Local recognition is the independent
+//! opt-in Paddle CPU CLI; this service does not yet execute it or verify WER,
+//! model weights or VPC/HIPAA compliance.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -90,12 +89,17 @@ fn blake3_hex(bytes: &[u8]) -> String {
     hex::encode(blake3::hash(bytes).as_bytes())
 }
 
-fn compute_hitl_flagged(confidence: f64, wer_percent: f64) -> bool {
-    confidence < HITL_CONFIDENCE_THRESHOLD || wer_percent >= WER_SLA_PERCENT
-}
-
-fn compute_sla_met(wer_percent: f64) -> bool {
-    wer_percent < WER_SLA_PERCENT
+fn metadata_only(response: &mut HtrEngineResponse) {
+    // These fields historically accepted caller assertions. No transcription,
+    // reference text, model execution or compliance evidence is present.
+    response.hitl_flagged = true;
+    response.sla_met = false;
+    response.hipaa_vpc_local_only = false;
+    response.status = if response.degraded_mode {
+        "metadata_only_degraded".into()
+    } else {
+        "metadata_only".into()
+    };
 }
 
 pub fn validate_request(req: &HtrEngineRequest) -> Result<(), KernelError> {
@@ -104,7 +108,7 @@ pub fn validate_request(req: &HtrEngineRequest) -> Result<(), KernelError> {
     }
     if !req.hipaa_vpc_local_only {
         return Err(KernelError::Validation(
-            "hipaa_vpc_local_only must be true for R34-F48 VPC-local compliance".into(),
+            "hipaa_vpc_local_only must request local-only processing".into(),
         ));
     }
     let lexicon = req.domain_lexicon.trim();
@@ -186,14 +190,12 @@ impl HtrEngineService {
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
-        let hitl_flagged = compute_hitl_flagged(req.confidence, req.wer_percent);
-        let sla_met = compute_sla_met(req.wer_percent);
+        let hitl_flagged = true;
+        let sla_met = false;
         let status = if degraded {
-            "degraded_vpc_local".to_string()
-        } else if hitl_flagged {
-            "hitl_review_required".to_string()
+            "metadata_only_degraded".to_string()
         } else {
-            "completed".to_string()
+            "metadata_only".to_string()
         };
 
         let domain_lexicon = req.domain_lexicon.trim().to_string();
@@ -212,16 +214,8 @@ impl HtrEngineService {
         );
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, &id, idempotency_key);
-        chain.push("VPC_VERIFIED", "TRANSCRIBED", &htr_model);
-        chain.push(
-            "TRANSCRIBED",
-            &status,
-            if hitl_flagged {
-                "hitl_flagged"
-            } else {
-                "sla_verified"
-            },
-        );
+        chain.push("REQUESTED", "METADATA_RECORDED", &htr_model);
+        chain.push("METADATA_RECORDED", &status, "not_transcribed");
 
         let latency_ms = start.elapsed().as_millis() as u64;
         let response = HtrEngineResponse {
@@ -237,7 +231,7 @@ impl HtrEngineService {
             wer_percent: req.wer_percent,
             hitl_flagged,
             sla_met,
-            hipaa_vpc_local_only: req.hipaa_vpc_local_only,
+            hipaa_vpc_local_only: false,
             transcription_digest_blake3,
             degraded_mode: degraded,
             execution_plan,
@@ -282,6 +276,7 @@ impl HtrEngineService {
         out.status = record.status;
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
+        metadata_only(&mut out);
         Ok((out, replayed))
     }
 
@@ -295,6 +290,7 @@ impl HtrEngineService {
         out.status = record.status;
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
+        metadata_only(&mut out);
         Ok(out)
     }
 
@@ -309,6 +305,7 @@ impl HtrEngineService {
                 out.status = rec.status;
                 out.audit_checksum = rec.audit_checksum;
                 out.updated_at_ms = rec.updated_at_ms;
+                metadata_only(&mut out);
                 Some(out)
             })
             .collect()
@@ -342,19 +339,10 @@ impl HtrEngineService {
             current.wer_percent = wer;
         }
 
-        current.hitl_flagged = compute_hitl_flagged(current.confidence, current.wer_percent);
-        current.sla_met = compute_sla_met(current.wer_percent);
-
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
         current.degraded_mode = degraded;
-        current.status = if degraded {
-            "degraded_vpc_local".to_string()
-        } else if current.hitl_flagged {
-            "hitl_review_required".to_string()
-        } else {
-            "completed".to_string()
-        };
+        metadata_only(&mut current);
         current.transcription_digest_blake3 = blake3_hex(
             format!(
                 "{}:{}:{}:{}:{:.4}:{:.3}",
@@ -445,13 +433,14 @@ mod tests {
     }
 
     #[test]
-    fn creates_htr_transcription_meeting_sla_without_hitl() {
+    fn records_metadata_without_claiming_transcription_or_sla() {
         let (_dir, svc, ledger, _) = make_service();
         let (resp, replayed) = svc.create("t1", "idem-1", valid_req()).unwrap();
         assert!(!replayed);
-        assert!(resp.sla_met);
-        assert!(!resp.hitl_flagged);
-        assert_eq!(resp.status, "completed");
+        assert!(!resp.sla_met);
+        assert!(resp.hitl_flagged);
+        assert!(!resp.hipaa_vpc_local_only);
+        assert_eq!(resp.status, "metadata_only");
         assert_eq!(resp.feature_id, FEATURE_ID);
         assert_eq!(resp.htr_model, "olmocr-2");
         assert_eq!(resp.transcription_digest_blake3.len(), 64);
@@ -459,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn flags_hitl_on_low_confidence_or_high_wer() {
+    fn caller_metrics_never_clear_review_or_certify_sla() {
         let (_dir, svc, _, _) = make_service();
 
         let mut low_conf = valid_req();
@@ -467,8 +456,10 @@ mod tests {
         low_conf.wer_percent = 3.0;
         let (r1, _) = svc.create("t1", "i-low-conf", low_conf).unwrap();
         assert!(r1.hitl_flagged);
-        assert!(r1.sla_met);
-        assert_eq!(r1.status, "hitl_review_required");
+        assert!(!r1.sla_met);
+        assert_eq!(r1.status, "metadata_only");
+        assert!(!svc.get("t1", &r1.id).unwrap().hipaa_vpc_local_only);
+        assert!(svc.list("t1")[0].hitl_flagged);
 
         let mut high_wer = valid_req();
         high_wer.confidence = 0.95;
@@ -572,6 +563,8 @@ mod tests {
         assert!(!r1);
         assert!(r2);
         assert_eq!(a.id, b.id);
+        assert!(!b.sla_met);
+        assert!(b.hitl_flagged);
         assert_eq!(ledger.tenant_total_units("t1"), 1);
 
         let mut mod_req = valid_req();
@@ -631,7 +624,7 @@ mod tests {
         resilience.set_tenant_degraded("t1", true);
         let (resp, _) = svc.create("t1", "i-deg", valid_req()).unwrap();
         assert!(resp.degraded_mode);
-        assert_eq!(resp.status, "degraded_vpc_local");
+        assert_eq!(resp.status, "metadata_only_degraded");
     }
 
     #[test]
