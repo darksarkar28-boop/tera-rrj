@@ -160,16 +160,16 @@ def bounded_call(command, image, seconds):
     return json.loads(stdout)
 
 
-def page(image, models, tessdata, languages):
+def page(image, models, tessdata, languages, timeout=PAGE_TIMEOUT):
     from PIL import Image
 
     if (not 1 <= len(languages) <= MAX_LANGUAGES or len(set(languages))!=len(languages)
             or not set(languages)<=LANGUAGES):
         raise ValueError("invalid language hints")
-    deadline = time.monotonic()+PAGE_TIMEOUT
+    deadline = time.monotonic()+min(PAGE_TIMEOUT, timeout)
     result = bounded_call(["/usr/bin/prlimit","--cpu=20:20","--as=2147483648:2147483648",
                            "--core=0:0","--",sys.executable,str(Path(__file__).resolve()),
-                           "--onnx-models",str(models),"--detect-worker"],image,25)
+                           "--onnx-models",str(models),"--detect-worker"],image,min(25,deadline-time.monotonic()))
     _, dims, _, pixels = image.split(b"\n",3)
     w,h=map(int,dims.split())
     if result["source_width"]!=w or result["source_height"]!=h:

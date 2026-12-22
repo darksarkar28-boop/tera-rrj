@@ -164,3 +164,33 @@ separate from the ten same-line CER cases and are not evidence of the
 representative document SLA. Arbitrary page layouts, perspective correction,
 full PDF ingestion, automatic script estimation, secure hosted execution
 and R38/R39/R19/R24 contracts remain separate production integration work.
+
+## Local scanned PDF page ranges
+
+With system Poppler tools (`pdfinfo`, `pdftoppm`) installed, provision the
+same models and run:
+
+```sh
+.onnx-venv/bin/python recognize_pdf.py --onnx-models onnx-models --models models \
+  --language hin --first-page 1 --last-page 3 < scan.pdf
+```
+
+The adapter checks the actual page count and refuses encrypted or malformed
+inputs, documents over 16 MiB or 1000 pages, and ranges larger than three
+pages. Each selected page is rasterized to grayscale at at most 1600 pixels
+on the long side, then processed by the real detector and line router.
+Output groups lines by one-based page number, identifies the next page for
+pagination, and explicitly uses top-left **rendered raster pixels**, not
+PDF points. The same language hints apply throughout each selected range.
+Poppler subprocesses have CPU, address-space, anonymous output-file and
+wall-time limits; the range has a 180-second deadline. If any selected
+page fails (including blank/unsupported geometry), no partial JSON is
+returned. This adapter creates no named document or raster file.
+
+Hosted fixtures use a generated multi-page image-only PDF, compare actual
+returned lines with independent labels, exercise a noninitial range and
+verify failure atomicity. This is a local PDF adapter, not streaming gRPC,
+native/vector-text extraction, an externally sandboxed PDF parser, or
+guaranteed zero-retention. Untrusted PDFs require hardened OS isolation for
+hosted use. Layout, script selection, representative accuracy and
+authenticated production integration remain outstanding.

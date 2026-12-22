@@ -17,7 +17,7 @@ jobs:
       - name: Install local CPU OCR and fixture fonts
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends tesseract-ocr fonts-noto-core fonts-noto-cjk python3-pil libraqm0
+          sudo apt-get install --yes --no-install-recommends tesseract-ocr poppler-utils fonts-noto-core fonts-noto-cjk python3-pil libraqm0
       - name: Provision pinned Apache-2.0 language models
         run: |
           models="$RUNNER_TEMP/rrj-f45-models"
@@ -44,3 +44,6 @@ jobs:
       - name: Detect real text lines and recognize bounded multilingual pages
         run: |
           PYTHONPATH="$RUNNER_TEMP/rrj-f45-onnx-deps" RRJ_ONNX_MODELS="$RUNNER_TEMP/rrj-f45-onnx" RRJ_TESSDATA_DIR="$RUNNER_TEMP/rrj-f45-models" python ocr/multilingual-sota/tests/test_onnx_page.py -v
+      - name: Render and recognize actual scanned PDF ranges
+        run: |
+          PYTHONPATH="$RUNNER_TEMP/rrj-f45-onnx-deps" RRJ_ONNX_MODELS="$RUNNER_TEMP/rrj-f45-onnx" RRJ_TESSDATA_DIR="$RUNNER_TEMP/rrj-f45-models" python ocr/multilingual-sota/tests/test_pdf_recognition.py -v
