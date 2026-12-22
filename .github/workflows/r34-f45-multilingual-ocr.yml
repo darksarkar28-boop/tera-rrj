@@ -1,0 +1,33 @@
+name: R34-F45 Local Multilingual OCR
+on:
+  pull_request:
+    paths:
+      - 'ocr/multilingual-sota/**'
+      - '.github/workflows/r34-f45-multilingual-ocr.yml'
+permissions:
+  contents: read
+jobs:
+  multilingual-fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install local CPU OCR and fixture fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends tesseract-ocr fonts-noto-core fonts-noto-cjk python3-pil libraqm0
+      - name: Provision pinned Apache-2.0 language models
+        run: |
+          models="$RUNNER_TEMP/rrj-f45-models"
+          mkdir -p "$models"
+          manifest="$PWD/ocr/multilingual-sota/tessdata-fast.sha256"
+          cd "$models"
+          while read -r digest filename; do
+            curl --fail --location --retry 3 --max-time 45 "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/65727574dfcd264acbb0c3e07860e4e9e9b22185/$filename" -o "$filename"
+          done < "$manifest"
+          sha256sum --check "$manifest"
+      - name: Decode synthetic multilingual images and independently measure CER
+        run: |
+          RRJ_TESSDATA_DIR="$RUNNER_TEMP/rrj-f45-models" /usr/bin/python3 ocr/multilingual-sota/tests/test_local_recognition.py -v
