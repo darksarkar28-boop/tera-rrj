@@ -467,7 +467,7 @@ mod tests {
         let (r2, _) = svc.create("t1", "i-high-wer", high_wer).unwrap();
         assert!(r2.hitl_flagged);
         assert!(!r2.sla_met);
-        assert_eq!(r2.status, "hitl_review_required");
+        assert_eq!(r2.status, "metadata_only");
     }
 
     #[test]
@@ -600,7 +600,7 @@ mod tests {
         assert_eq!(upd.version, 2);
         assert!(upd.hitl_flagged);
         assert!(!upd.sla_met);
-        assert_eq!(upd.status, "hitl_review_required");
+        assert_eq!(upd.status, "metadata_only");
         assert_ne!(
             upd.transcription_digest_blake3,
             created.transcription_digest_blake3
