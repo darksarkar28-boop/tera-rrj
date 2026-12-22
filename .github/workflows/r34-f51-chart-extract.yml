@@ -1,0 +1,36 @@
+name: R34-F51 chart pixel extraction
+on:
+  pull_request:
+    paths:
+      - 'ocr/chart-extractor/**'
+      - '.github/workflows/r34-f51-chart-extract.yml'
+  push:
+    branches: [feat/r34-f51-chart-extractor]
+    paths:
+      - 'ocr/chart-extractor/**'
+      - '.github/workflows/r34-f51-chart-extract.yml'
+permissions:
+  contents: read
+jobs:
+  chart-fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Provision pinned OCR model and synthetic fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tesseract-ocr fonts-dejavu-core
+          python -m pip install --require-hashes --only-binary=:all: -r ocr/chart-extractor/requirements-test.txt
+          mkdir -p "$RUNNER_TEMP/chart-model"
+          curl --fail --silent --show-error --location --retry 3 --output "$RUNNER_TEMP/chart-model/eng.traineddata" https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/65727574dfcd264acbb0c3e07860e4e9e9b22185/eng.traineddata
+          printf '%s  %s\n' '7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2' "$RUNNER_TEMP/chart-model/eng.traineddata" | sha256sum --check
+      - name: Recognize actual chart pixels and check independent expected values
+        run: |
+          export RRJ_CHART_MODEL="$RUNNER_TEMP/chart-model/eng.traineddata"
+          python -m unittest discover -s ocr/chart-extractor -p 'test_extract_bars.py' -v

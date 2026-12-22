@@ -1,11 +1,7 @@
 //! Feature `R34-F51`: Chart, Plot & Infographic Data-Table Extractor (`ocr/chart-extractor`).
 //!
-//! ONNX chart-detector + VLM axis/series extractor converting bar, line, pie, stacked-bar charts,
-//! and infographics into deterministic JSON & CSV data tables with:
-//! - R38 numeric sanity checks (axis monotonicity, series sum validation, MAD outlier bounds)
-//! - Provenance crop URI generation and SHA-256 verification
-//! - Estimated confidence tagging when `chart_type == "stacked_bar"`
-//! - `>93%` numeric axis accuracy SLA tracking.
+//! Legacy metadata lifecycle and numeric sanity checks. Actual bounded raster
+//! extraction is provided by extract_bars.py; this service does not invoke it.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -79,7 +75,7 @@ pub struct ChartExtractorRequest {
 }
 
 fn default_axis_accuracy() -> f64 {
-    0.95
+    0.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,7 +155,7 @@ pub fn validate_request(req: &ChartExtractorRequest) -> Result<(), KernelError> 
         return Err(KernelError::Validation("title is required".into()));
     }
     validate_bbox(req.bbox)?;
-    if req.x_axis_labels.is_empty() {
+    if req.x_axis_labels.is_empty() || req.x_axis_labels.len() > MAX_POINTS_PER_SERIES {
         return Err(KernelError::Validation(
             "x_axis_labels must contain at least one label".into(),
         ));
@@ -177,8 +173,9 @@ pub fn validate_request(req: &ChartExtractorRequest) -> Result<(), KernelError> 
             "numeric_axis_accuracy must be finite within 0.0..=1.0".into(),
         ));
     }
+    let mut names = std::collections::HashSet::new();
     for s in &req.series {
-        if s.name.trim().is_empty() {
+        if s.name.trim().is_empty() || s.name == "label" || !names.insert(&s.name) {
             return Err(KernelError::Validation("series name is required".into()));
         }
         if s.values.is_empty() || s.values.len() > MAX_POINTS_PER_SERIES {
@@ -202,7 +199,9 @@ pub fn validate_request(req: &ChartExtractorRequest) -> Result<(), KernelError> 
             )));
         }
     }
-    if req.y_axis_ticks.iter().any(|v| !v.is_finite()) {
+    if req.y_axis_ticks.len() > MAX_POINTS_PER_SERIES
+        || req.y_axis_ticks.iter().any(|v| !v.is_finite())
+    {
         return Err(KernelError::Validation(
             "y_axis_ticks contains non-finite values".into(),
         ));
@@ -220,6 +219,9 @@ pub fn validate_request(req: &ChartExtractorRequest) -> Result<(), KernelError> 
         }
     }
     if let Some(hex_bytes) = &req.crop_bytes_hex {
+        if hex_bytes.len() > 2 * 6_000_064 {
+            return Err(KernelError::Validation("crop bytes exceed limit".into()));
+        }
         hex::decode(hex_bytes).map_err(|_| {
             KernelError::Validation("crop_bytes_hex must be valid hexadecimal".into())
         })?;
@@ -239,8 +241,8 @@ pub fn run_r38_numeric_sanity(
     let axis_monotonic = if y_axis_ticks.len() <= 1 {
         true
     } else {
-        let non_dec = y_axis_ticks.windows(2).all(|w| w[1] >= w[0]);
-        let non_inc = y_axis_ticks.windows(2).all(|w| w[1] <= w[0]);
+        let non_dec = y_axis_ticks.windows(2).all(|w| w[1] > w[0]);
+        let non_inc = y_axis_ticks.windows(2).all(|w| w[1] < w[0]);
         non_dec || non_inc
     };
     if !axis_monotonic {
@@ -252,7 +254,7 @@ pub fn run_r38_numeric_sanity(
         for (idx, s) in series.iter().enumerate() {
             if let Some(&expected) = expected_totals.get(idx) {
                 let actual: f64 = s.values.iter().sum();
-                if (actual - expected).abs() > SERIES_SUM_TOLERANCE {
+                if !actual.is_finite() || (actual - expected).abs() > SERIES_SUM_TOLERANCE {
                     series_sums_valid = false;
                     notes.push(format!(
                         "series '{}' sum mismatch: actual={actual:.4}, expected={expected:.4}",
@@ -308,50 +310,39 @@ pub fn run_r38_numeric_sanity(
     }
 }
 
-/// Builds a deterministic provenance crop URI and SHA-256 verification digest.
+/// Hash provided bytes only; this does not verify a source crop or store an object.
 #[must_use]
 pub fn build_provenance_crop(
-    tenant_id: &str,
-    document_id: &str,
+    _tenant_id: &str,
+    _document_id: &str,
     page_number: u32,
     bbox: [f64; 4],
     crop_bytes_hex: Option<&str>,
 ) -> ProvenanceCrop {
-    let raw_bytes = crop_bytes_hex
+    let digest = crop_bytes_hex
         .and_then(|h| hex::decode(h).ok())
-        .unwrap_or_else(|| {
-            format!(
-                "{tenant_id}:{document_id}:{page_number}:{:.4},{:.4},{:.4},{:.4}",
-                bbox[0], bbox[1], bbox[2], bbox[3]
-            )
-            .into_bytes()
-        });
-    let digest = sha256_hex(&raw_bytes);
-    let safe_doc: String = document_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let crop_uri = format!(
-        "r2://crops/{tenant_id}/{safe_doc}/p{page_number}/{}.png",
-        &digest[..16]
-    );
-    let verified = sha256_hex(&raw_bytes) == digest;
+        .filter(|bytes| !bytes.is_empty())
+        .map_or_else(String::new, |bytes| sha256_hex(&bytes));
     ProvenanceCrop {
-        crop_uri,
+        crop_uri: String::new(),
         sha256_hex: digest,
         bbox,
         page_number,
-        verified,
+        verified: false,
     }
 }
 
 fn csv_escape(field: &str) -> String {
+    // Prevent user-supplied spreadsheet formulas, including after whitespace.
+    let guarded;
+    let field = if field.starts_with(['\t', '\r', '\n'])
+        || field.trim_start().starts_with(['=', '+', '-', '@'])
+    {
+        guarded = format!("'{field}");
+        &guarded
+    } else {
+        field
+    };
     if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
         format!("\"{}\"", field.replace('"', "\"\""))
     } else {
@@ -360,11 +351,10 @@ fn csv_escape(field: &str) -> String {
 }
 
 fn format_float(v: f64) -> String {
-    let rounded = (v * 10_000.0).round() / 10_000.0;
-    if rounded == 0.0 {
+    if v == 0.0 {
         "0".to_string()
     } else {
-        format!("{rounded}")
+        v.to_string()
     }
 }
 
@@ -414,10 +404,7 @@ pub fn serialize_structured_json_table(
             );
             for s in series {
                 let v = s.values.get(i).copied().unwrap_or(0.0);
-                obj.insert(
-                    s.name.clone(),
-                    serde_json::json!((v * 10_000.0).round() / 10_000.0),
-                );
+                obj.insert(s.name.clone(), serde_json::json!(v));
             }
             serde_json::Value::Object(obj)
         })
@@ -436,6 +423,35 @@ pub struct ChartExtractorService {
     ledger: Arc<WalUsageLedger>,
     resilience: Arc<TenantResilienceController>,
     otel: Arc<OtelRingBuffer>,
+}
+
+fn mark_metadata_only(out: &mut ChartExtractorResponse) {
+    out.confidence_mode = "unverified_metadata".into();
+    out.numeric_axis_accuracy = 0.0;
+    out.axis_accuracy_sla_met = false;
+    if !out.provenance.crop_uri.is_empty() {
+        // Prior versions may have hashed invented metadata, not bytes.
+        out.provenance.sha256_hex.clear();
+    }
+    out.provenance.verified = false;
+    out.provenance.crop_uri.clear();
+    out.execution_plan = vec!["metadata_sanity_check".into(), "metadata_csv_json".into()];
+    out.csv_table = serialize_deterministic_csv(&out.x_axis_labels, &out.series);
+    out.status = if out.degraded_mode {
+        "metadata_only_degraded"
+    } else if !out.sanity_report.passed {
+        "metadata_only_with_sanity_warnings"
+    } else {
+        "metadata_only"
+    }
+    .into();
+    out.json_table = serialize_structured_json_table(
+        &out.title,
+        &out.chart_type,
+        &out.confidence_mode,
+        &out.x_axis_labels,
+        &out.series,
+    );
 }
 
 impl ChartExtractorService {
@@ -468,12 +484,7 @@ impl ChartExtractorService {
         let execution_plan = if let Some(dag) = &req.dag {
             compile_bounded_dag(dag)?.execution_order
         } else {
-            vec![
-                "onnx_chart_detector_crop".into(),
-                "vlm_axis_series_extract".into(),
-                "r38_numeric_sanity_check".into(),
-                "csv_json_provenance_emit".into(),
-            ]
+            vec!["metadata_sanity_check".into(), "metadata_csv_json".into()]
         };
 
         let request_digest = blake3_hex(&serde_json::to_vec(&req).unwrap_or_default());
@@ -485,12 +496,8 @@ impl ChartExtractorService {
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
-        let confidence_mode = if req.chart_type == "stacked_bar" {
-            "estimated".to_string()
-        } else {
-            "measured".to_string()
-        };
-        let axis_accuracy_sla_met = req.numeric_axis_accuracy > TARGET_AXIS_ACCURACY_MIN;
+        let confidence_mode = "unverified_metadata".to_string();
+        let axis_accuracy_sla_met = false;
 
         let sanity_report = run_r38_numeric_sanity(
             &req.y_axis_ticks,
@@ -514,11 +521,11 @@ impl ChartExtractorService {
         );
 
         let status = if degraded {
-            "degraded_onnx_only_fallback".to_string()
+            "metadata_only_degraded".to_string()
         } else if !sanity_report.passed {
-            "completed_with_sanity_warnings".to_string()
+            "metadata_only_with_sanity_warnings".to_string()
         } else {
-            "completed".to_string()
+            "metadata_only".to_string()
         };
 
         let extractor_digest_blake3 = blake3_hex(
@@ -534,8 +541,8 @@ impl ChartExtractorService {
         );
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, &id, idempotency_key);
-        chain.push("ADMITTED", "EXTRACTED", &req.chart_type);
-        chain.push("EXTRACTED", &status, &confidence_mode);
+        chain.push("ADMITTED", "METADATA", &req.chart_type);
+        chain.push("METADATA", &status, &confidence_mode);
 
         let latency_ms = start.elapsed().as_millis() as u64;
         let response = ChartExtractorResponse {
@@ -549,7 +556,7 @@ impl ChartExtractorService {
             chart_type: req.chart_type,
             title: req.title,
             confidence_mode,
-            numeric_axis_accuracy: req.numeric_axis_accuracy,
+            numeric_axis_accuracy: 0.0,
             axis_accuracy_sla_met,
             x_axis_labels: req.x_axis_labels,
             y_axis_ticks: req.y_axis_ticks,
@@ -602,6 +609,7 @@ impl ChartExtractorService {
         out.status = record.status;
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
+        mark_metadata_only(&mut out);
         Ok((out, replayed))
     }
 
@@ -615,6 +623,7 @@ impl ChartExtractorService {
         out.status = record.status;
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
+        mark_metadata_only(&mut out);
         Ok(out)
     }
 
@@ -630,6 +639,7 @@ impl ChartExtractorService {
                 out.status = rec.status;
                 out.audit_checksum = rec.audit_checksum;
                 out.updated_at_ms = rec.updated_at_ms;
+                mark_metadata_only(&mut out);
                 Some(out)
             })
             .collect()
@@ -653,7 +663,7 @@ impl ChartExtractorService {
             current.title = title;
         }
         if let Some(ticks) = req.y_axis_ticks {
-            if ticks.iter().any(|v| !v.is_finite()) {
+            if ticks.len() > MAX_POINTS_PER_SERIES || ticks.iter().any(|v| !v.is_finite()) {
                 return Err(KernelError::Validation(
                     "y_axis_ticks contains non-finite values".into(),
                 ));
@@ -666,8 +676,12 @@ impl ChartExtractorService {
                     "series count must be within 1..={MAX_SERIES_COUNT}"
                 )));
             }
+            let mut names = std::collections::HashSet::new();
             for s in &series {
-                if s.values.len() != current.x_axis_labels.len()
+                if s.name.trim().is_empty()
+                    || s.name == "label"
+                    || !names.insert(&s.name)
+                    || s.values.len() != current.x_axis_labels.len()
                     || s.values.iter().any(|v| !v.is_finite())
                 {
                     return Err(KernelError::Validation(format!(
@@ -684,8 +698,9 @@ impl ChartExtractorService {
                     "numeric_axis_accuracy must be finite within 0.0..=1.0".into(),
                 ));
             }
-            current.numeric_axis_accuracy = acc;
-            current.axis_accuracy_sla_met = acc > TARGET_AXIS_ACCURACY_MIN;
+            // Retain compatibility with the input field; no accuracy measurement occurred.
+            current.numeric_axis_accuracy = 0.0;
+            current.axis_accuracy_sla_met = false;
         }
 
         current.sanity_report =
@@ -703,11 +718,11 @@ impl ChartExtractorService {
             || self.resilience.is_circuit_open(tenant_id, ts);
         current.degraded_mode = degraded;
         current.status = if degraded {
-            "degraded_onnx_only_fallback".to_string()
+            "metadata_only_degraded".to_string()
         } else if !current.sanity_report.passed {
-            "completed_with_sanity_warnings".to_string()
+            "metadata_only_with_sanity_warnings".to_string()
         } else {
-            "completed".to_string()
+            "metadata_only".to_string()
         };
 
         current.extractor_digest_blake3 = blake3_hex(
@@ -810,38 +825,34 @@ mod tests {
     }
 
     #[test]
-    fn extracts_bar_chart_with_csv_json_and_provenance_sha256() {
+    fn serializes_unverified_chart_metadata_with_optional_bytes_digest() {
         let (_dir, svc, ledger, _) = make_service();
         let (resp, replayed) = svc.create("t1", "idem-1", valid_req()).unwrap();
         assert!(!replayed);
         assert_eq!(resp.feature_id, FEATURE_ID);
-        assert_eq!(resp.confidence_mode, "measured");
-        assert!(resp.axis_accuracy_sla_met);
+        assert_eq!(resp.confidence_mode, "unverified_metadata");
+        assert!(!resp.axis_accuracy_sla_met);
         assert!(resp.sanity_report.passed);
-        assert!(resp.provenance.verified);
-        assert!(
-            resp.provenance
-                .crop_uri
-                .starts_with("r2://crops/t1/q4-earnings-deck/p7/")
-        );
+        assert!(!resp.provenance.verified);
+        assert!(resp.provenance.crop_uri.is_empty());
         assert_eq!(resp.provenance.sha256_hex.len(), 64);
         assert_eq!(resp.extractor_digest_blake3.len(), 64);
         assert!(
             resp.csv_table
                 .starts_with("label,Revenue\nQ1,40\nQ2,52\nQ3,61\nQ4,74")
         );
-        assert_eq!(resp.json_table["confidence_mode"], "measured");
+        assert_eq!(resp.json_table["confidence_mode"], "unverified_metadata");
         assert_eq!(ledger.tenant_total_units("t1"), 1);
     }
 
     #[test]
-    fn tags_stacked_bar_as_estimated_confidence() {
+    fn stacked_bar_metadata_is_not_inference_evidence() {
         let (_dir, svc, _, _) = make_service();
         let mut req = valid_req();
         req.chart_type = "stacked_bar".into();
         let (resp, _) = svc.create("t1", "idem-stack", req).unwrap();
-        assert_eq!(resp.confidence_mode, "estimated");
-        assert_eq!(resp.json_table["confidence_mode"], "estimated");
+        assert_eq!(resp.confidence_mode, "unverified_metadata");
+        assert_eq!(resp.json_table["confidence_mode"], "unverified_metadata");
     }
 
     #[test]
@@ -856,7 +867,26 @@ mod tests {
         assert!(!resp.sanity_report.series_sums_valid);
         assert!(resp.sanity_report.outlier_count >= 1);
         assert!(!resp.sanity_report.passed);
-        assert_eq!(resp.status, "completed_with_sanity_warnings");
+        assert_eq!(resp.status, "metadata_only_with_sanity_warnings");
+    }
+
+    #[test]
+    fn metadata_without_bytes_and_csv_formula_are_not_trusted() {
+        let (_dir, svc, _, _) = make_service();
+        let mut req = valid_req();
+        req.crop_bytes_hex = None;
+        req.numeric_axis_accuracy = 1.0;
+        req.x_axis_labels[0] = " =SUM(A1:A2)".into();
+        req.series[0].name = "@formula".into();
+        let (resp, _) = svc.create("t1", "metadata-safety", req).unwrap();
+        assert_eq!(resp.status, "metadata_only");
+        assert!(!resp.axis_accuracy_sla_met);
+        assert!(resp.provenance.sha256_hex.is_empty());
+        assert!(
+            resp.csv_table
+                .starts_with("label,'@formula\n' =SUM(A1:A2),40")
+        );
+        assert!(!run_r38_numeric_sanity(&[0.0, 0.0, 1.0], &resp.series, None).axis_monotonic);
     }
 
     #[test]
@@ -927,6 +957,9 @@ mod tests {
             .unwrap();
         assert_eq!(upd.version, 2);
         assert_eq!(upd.title, "Revised Revenue");
+        assert!(!upd.axis_accuracy_sla_met);
+        assert_eq!(upd.numeric_axis_accuracy, 0.0);
+        assert!(!upd.provenance.verified);
 
         let stale = svc.update(
             "t1",
@@ -951,7 +984,7 @@ mod tests {
         }
         let (resp_t1, _) = svc.create("t1", "i-cb-1", valid_req()).unwrap();
         assert!(resp_t1.degraded_mode);
-        assert_eq!(resp_t1.status, "degraded_onnx_only_fallback");
+        assert_eq!(resp_t1.status, "metadata_only_degraded");
 
         let (resp_t2, _) = svc.create("t2", "i-cb-2", valid_req()).unwrap();
         assert!(!resp_t2.degraded_mode);
