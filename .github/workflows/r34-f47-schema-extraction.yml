@@ -4,6 +4,11 @@ on:
     paths:
       - 'ocr/constrained-extract/**'
       - '.github/workflows/r34-f47-schema-extraction.yml'
+  push:
+    branches: [feat/r34-f47-constrained-extract]
+    paths:
+      - 'ocr/constrained-extract/**'
+      - '.github/workflows/r34-f47-schema-extraction.yml'
 permissions:
   contents: read
 jobs:
@@ -18,6 +23,8 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install hash-pinned validator wheels
-        run: python -m pip install --target "$RUNNER_TEMP/f47-deps" --only-binary=:all: --require-hashes -r ocr/constrained-extract/requirements-schema.txt
+        run: |
+          python -m pip install --target "$RUNNER_TEMP/f47-deps" --only-binary=:all: --require-hashes -r ocr/constrained-extract/requirements-schema.txt
       - name: Run actual schema extraction and independent labeled fixture evaluation
-        run: PYTHONPATH="$RUNNER_TEMP/f47-deps" python ocr/constrained-extract/tests/test_schema_extraction.py -v
+        run: |
+          PYTHONPATH="$RUNNER_TEMP/f47-deps" python ocr/constrained-extract/tests/test_schema_extraction.py -v
