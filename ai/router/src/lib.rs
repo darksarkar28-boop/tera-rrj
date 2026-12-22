@@ -1,5 +1,6 @@
 //! R34-F10: R38 Unified AI Router & DLP Guardrails (`OWN-04`).
 
+pub mod loopback_provider;
 pub mod r38_unified_ai_router_dlp_guardrails_adapter;
 pub mod r38_unified_ai_router_dlp_guardrails_schema;
 pub mod r38_unified_ai_router_dlp_guardrails_service;
