@@ -17,6 +17,9 @@ use std::{io, num::NonZeroU64, time::Duration};
 use tera_rrj_kernel::{FeatureStateRecord, KernelError, pg_state::PgFeatureStore};
 use zeroize::Zeroizing;
 
+pub mod s3;
+use s3::{Pointer, S3ResultStore};
+
 pub const FEATURE_ID: &str = "R34-F55";
 const MAX_PAGE: usize = 16 * 1024 * 1024;
 const MAX_RESULT: usize = 256 * 1024;
@@ -67,6 +70,8 @@ pub struct SmartCache<M: ManageConnection<Connection = Client>> {
     locks: Pool<M>,
     key: Zeroizing<[u8; 32]>,
     key_epoch: String,
+    objects: Option<S3ResultStore>,
+    max_entries: u32,
 }
 
 fn invalid(message: &str) -> KernelError {
@@ -227,7 +232,57 @@ impl<M: ManageConnection<Connection = Client>> SmartCache<M> {
             locks: lock_pool,
             key: Zeroizing::new(key),
             key_epoch,
+            objects: None,
+            max_entries: 256,
         })
+    }
+
+    /// Opt in to object-backed cache results. Inline PostgreSQL cache generations
+    /// remain compatible and distinct. This is trusted composition, not request input.
+    pub fn with_s3(mut self, backend: S3ResultStore) -> Self {
+        self.objects = Some(backend);
+        self
+    }
+
+    /// Server-owned cap for retained results in one tenant/backend namespace.
+    /// Includes expired rows until maintenance clears them.
+    pub fn with_max_entries(mut self, max: u32) -> Result<Self, KernelError> {
+        if !(1..=4096).contains(&max) {
+            return Err(invalid("invalid cache capacity"));
+        }
+        self.max_entries = max;
+        Ok(self)
+    }
+
+    fn decode_payload(
+        &self,
+        scope: &Scope,
+        id: &str,
+        expiry: u64,
+        payload: &str,
+    ) -> Result<Vec<u8>, KernelError> {
+        match &self.objects {
+            None => decrypt(&*self.key, scope, id, expiry, payload),
+            Some(backend) => {
+                if payload.len() > 1024 {
+                    return Err(corrupt());
+                }
+                let pointer: Pointer = serde_json::from_str(payload).map_err(|_| corrupt())?;
+                if pointer.expires_ms != expiry {
+                    return Err(corrupt());
+                }
+                let encrypted = backend.get(&*self.key, &scope.tenant_id, id, &pointer)?;
+                decrypt(&*self.key, scope, id, expiry, &encrypted)
+            }
+        }
+    }
+
+    fn cleanup_payload(&self, tenant: &str, id: &str, payload: &str) -> Result<(), KernelError> {
+        if let Some(backend) = &self.objects {
+            let pointer: Pointer = serde_json::from_str(payload).map_err(|_| corrupt())?;
+            backend.delete(&*self.key, tenant, id, &pointer)?;
+        }
+        Ok(())
     }
 
     /// A cache-disabled request never computes a digest, queries cache storage,
@@ -254,7 +309,11 @@ impl<M: ManageConnection<Connection = Client>> SmartCache<M> {
         if !(MIN_TTL..=MAX_TTL).contains(&ttl_seconds) {
             return Err(invalid("cache TTL out of bounds"));
         }
-        let key = identity(&*self.key, &self.key_epoch, scope, page, ttl_seconds)?;
+        let mut key = identity(&*self.key, &self.key_epoch, scope, page, ttl_seconds)?;
+        if let Some(backend) = &self.objects {
+            let data = serde_json::to_vec(&(hex::encode(key), backend.namespace()))?;
+            key = hmac(&*self.key, b"tera-rrj-f55/object-identity-v1\0", &data);
+        }
         let lock_id = i64::from_be_bytes(key[..8].try_into().expect("eight bytes"));
         let mut connection = self
             .locks
@@ -297,7 +356,7 @@ impl<M: ManageConnection<Connection = Client>> SmartCache<M> {
             {
                 return Err(corrupt());
             }
-            let bytes = decrypt(&*self.key, scope, &id, expiry, &record.payload_json)?;
+            let bytes = self.decode_payload(scope, &id, expiry, &record.payload_json)?;
             if db_now(&mut tx)? >= expiry {
                 return Err(unavailable("cache generation expired; retry"));
             }
@@ -309,10 +368,51 @@ impl<M: ManageConnection<Connection = Client>> SmartCache<M> {
                 charged_units: Some(0),
             });
         }
+        // Distinct keyspace from per-content bigint locks. Serialize only
+        // cache misses within a tenant/backend so capacity cannot race.
+        let namespace = self.objects.as_ref().map(|o| o.namespace());
+        let cap_scope = serde_json::to_string(&(&scope.tenant_id, namespace))?;
+        let admitted: bool = tx
+            .query_one(
+                "SELECT pg_try_advisory_xact_lock(55755,pg_catalog.hashtext($1))",
+                &[&cap_scope],
+            )
+            .map_err(|_| unavailable("cache capacity lock unavailable"))?
+            .get(0);
+        if !admitted {
+            return Err(KernelError::RateLimited(
+                "tenant cache publication in progress; retry later".into(),
+            ));
+        }
+        let entries: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM tera_rrj.tera_rrj_feature_state
+            WHERE feature_id=$1 AND tenant_id=$2 AND status='cached' AND deleted_at_ms IS NULL
+            AND (payload_json::jsonb->>'backend_namespace') IS NOT DISTINCT FROM $3::text",
+                &[&FEATURE_ID, &scope.tenant_id, &namespace],
+            )
+            .map_err(|_| unavailable("cache capacity check unavailable"))?
+            .get(0);
+        if entries >= i64::from(self.max_entries) {
+            return Err(KernelError::RateLimited(
+                "tenant cache capacity reached".into(),
+            ));
+        }
         let bytes = compute(page)?;
-        let payload = serde_json::to_string(&encrypt(&*self.key, scope, &id, expiry, &bytes)?)?;
+        let encrypted = serde_json::to_string(&encrypt(&*self.key, scope, &id, expiry, &bytes)?)?;
+        let payload = match &self.objects {
+            None => encrypted,
+            Some(backend) => serde_json::to_string(&backend.put(
+                &*self.key,
+                &scope.tenant_id,
+                &id,
+                expiry,
+                encrypted,
+            )?)?,
+        };
         let finished = db_now(&mut tx)?;
         if finished >= expiry {
+            self.cleanup_payload(&scope.tenant_id, &id, &payload)?;
             return Err(unavailable(
                 "cache generation expired before publication; retry",
             ));
@@ -324,22 +424,41 @@ impl<M: ManageConnection<Connection = Client>> SmartCache<M> {
             request_fingerprint: id.clone(),
             status: "cached".into(),
             audit_checksum: hex::encode(Sha256::digest(payload.as_bytes())),
-            payload_json: payload,
+            payload_json: payload.clone(),
             version: 1,
             deleted_at_ms: None,
             created_at_ms: finished,
             updated_at_ms: finished,
         };
-        let (stored, replay) = self
+        let (stored, replay) = match self
             .store
-            .create_metered(record, NonZeroU64::new(1).expect("one credit"))?;
+            .create_metered(record, NonZeroU64::new(1).expect("one credit"))
+        {
+            Ok(pair) => pair,
+            // A quota rejection definitely rolls back the transaction. An
+            // ambiguous commit/storage error must not delete a possibly live object.
+            Err(e @ KernelError::RateLimited(_)) => {
+                self.cleanup_payload(&scope.tenant_id, &id, &payload)?;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        if replay && stored.payload_json != payload {
+            self.cleanup_payload(&scope.tenant_id, &id, &payload)?;
+        }
         if stored.status != "cached"
             || stored.request_fingerprint != id
             || stored.audit_checksum != hex::encode(Sha256::digest(stored.payload_json.as_bytes()))
         {
             return Err(corrupt());
         }
-        let bytes = decrypt(&*self.key, scope, &id, expiry, &stored.payload_json)?;
+        let bytes = if replay {
+            self.decode_payload(scope, &id, expiry, &stored.payload_json)?
+        } else {
+            // Fresh output was already encrypted and uploaded by this request;
+            // avoid a second object read after committing the charge.
+            bytes
+        };
         if replay && db_now(&mut tx)? >= expiry {
             return Err(unavailable(
                 "cache generation expired before delivery; retry",
@@ -368,10 +487,12 @@ impl<M: ManageConnection<Connection = Client>> SmartCache<M> {
             .map_err(|_| unavailable("cache maintenance transaction unavailable"))?;
         tx.batch_execute("SET LOCAL statement_timeout = '5s'")
             .map_err(|_| unavailable("cannot bound maintenance"))?;
-        let rows=tx.query("SELECT id,version FROM tera_rrj.tera_rrj_feature_state
+        let namespace = self.objects.as_ref().map(|o| o.namespace());
+        let rows=tx.query("SELECT id,version,payload_json FROM tera_rrj.tera_rrj_feature_state
             WHERE feature_id=$1 AND tenant_id=$2 AND status='cached' AND deleted_at_ms IS NULL
               AND (payload_json::jsonb->>'expires_ms')::bigint <= floor(extract(epoch FROM clock_timestamp())*1000)::bigint
-            ORDER BY id LIMIT $3",&[&FEATURE_ID,&tenant,&i64::from(limit)])
+              AND (payload_json::jsonb->>'backend_namespace') IS NOT DISTINCT FROM $4::text
+            ORDER BY id LIMIT $3",&[&FEATURE_ID,&tenant,&i64::from(limit),&namespace])
             .map_err(|_|unavailable("cannot discover expired cache records"))?;
         tx.commit()
             .map_err(|_| unavailable("cache maintenance read failed"))?;
@@ -380,6 +501,8 @@ impl<M: ManageConnection<Connection = Client>> SmartCache<M> {
         for row in rows {
             let id: String = row.get(0);
             let version = u64::try_from(row.get::<_, i64>(1)).map_err(|_| corrupt())?;
+            let payload: String = row.get(2);
+            self.cleanup_payload(tenant, &id, &payload)?;
             let checksum = hex::encode(Sha256::digest(
                 format!("f55-expired:{id}:{version}").as_bytes(),
             ));

@@ -29,16 +29,33 @@ hashes or encryption key into this interface. Use separately bounded pools
 with mandatory verified TLS, explicit server-owned key provisioning and a
 bounded OCR worker deadline shorter than the 30-second lock lease. The worker
 must still enforce pre-compute quota admission and end-to-end request
-idempotency; an interrupted publication can require recomputation. The cache
-only meters successful publication and is not an S3 implementation. Tenant
-quota limits result count indirectly; scheduled maintenance, total bytes
-limits, encrypted object-store integration, R43/R03 auth, and representative
-30% repeat-bill savings remain production acceptance tasks.
+idempotency; an interrupted publication can require recomputation. The cache only meters successful publication. Each tenant/backend namespace has a server-configurable retained-entry cap
+(default 256, maximum 4096); a tenant advisory lock prevents concurrent
+misses from exceeding it. Expired entries count until maintenance. Actual
+scheduled maintenance, R43/R03 auth, and representative 30% repeat-bill
+savings remain production acceptance tasks.
 
 The default suite tests identity, encryption and disabled-cache operation.
-The dedicated PR workflow runs the live-db test against disposable PostgreSQL
-17 and the checked-in foundation migrations. It tests independently managed
+An optional S3-compatible backend accepts an operator-configured private
+AmazonS3 client; it uploads only the exact encrypted AEAD payload using
+conditional create, authenticates the compact PostgreSQL pointer with HMAC,
+and verifies object length/digest before decryption. Pointer IDs do not
+contain raw tenant/document details. It uses an independent namespace per
+bucket/policy, bounds response bytes and object I/O time, and deletes confirmed
+unpublished objects on quota rollback and authenticated expired objects
+during maintenance. Ambiguous upload/commit failures may leave orphan
+ciphertext: configure a lifecycle longer than the maximum cache TTL plus
+a safe grace interval, separately from referenced-object cleanup. Do not
+use request-provided endpoints, credentials or bucket names. Actual
+credential/IAM policy, service TLS and lifecycle must be configured and
+verified by the deployment owner.
+
+The dedicated PR workflow runs the live-db tests against disposable
+PostgreSQL 17 and the checked-in foundation migrations plus the loopback
+Moto S3 HTTP protocol emulator. This is not an AWS or R2 production test. It tests independently managed
 replicas, cache/ledger atomicity, tenant and ACL isolation, model/schema
 invalidation (schema exercised in live fixture), zero-credit hits, encrypted
-persistence, bypass and tenant-scoped expiry cleanup. No customer data or
-real object-store credentials are used.
+persistence, bypass and tenant-scoped expiry cleanup. A fixed five-request
+synthetic workload (three distinct pages and two repeats) independently
+checks the shared ledger for 3 instead of 5 credits, or 40% savings in
+that fixture only. No customer data or real object-store credentials are used.

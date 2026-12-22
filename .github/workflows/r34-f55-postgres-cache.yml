@@ -1,4 +1,4 @@
-name: R34-F55 PostgreSQL cache integration
+name: R34-F55 PostgreSQL and S3 cache integration
 on:
   pull_request:
     paths:
@@ -35,10 +35,18 @@ jobs:
         env:
           TERA_RRJ_DATABASE_URL: postgresql://postgres:fixture-only@localhost:${{ job.services.postgres.ports['5432'] }}/postgres
         run: python scripts/db/migrate_postgres.py
-      - name: Verify cache crate and real PostgreSQL behavior
+      - name: Install pinned S3 protocol fixture
+        run: python -m pip install "moto[server]==5.1.20"
+      - name: Verify cache crate against PostgreSQL and loopback S3
         env:
           TERA_RRJ_F55_TEST_DSN: postgresql://postgres:fixture-only@localhost:${{ job.services.postgres.ports['5432'] }}/postgres
+          AWS_EC2_METADATA_DISABLED: 'true'
+          NO_PROXY: 127.0.0.1,localhost
         run: |
+          moto_server -H 127.0.0.1 -p 5000 >/tmp/f55-moto.log 2>&1 &
+          moto_pid=$!
+          trap 'kill "$moto_pid" 2>/dev/null || true' EXIT
+          python ocr/smart-cache/tests/start_s3.py
           cargo fmt --check --manifest-path ocr/smart-cache/Cargo.toml
           cargo clippy --locked --manifest-path ocr/smart-cache/Cargo.toml --features live-db --all-targets -- -D warnings
           cargo test --locked --manifest-path ocr/smart-cache/Cargo.toml --features live-db
