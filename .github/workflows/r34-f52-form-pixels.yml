@@ -1,0 +1,23 @@
+name: R34-F52 form pixel detection
+on:
+  pull_request:
+    paths:
+      - 'ocr/form-mark-detector/**'
+      - '.github/workflows/r34-f52-form-pixels.yml'
+  push:
+    branches: [feat/r34-f52-form-mark-detector]
+    paths:
+      - 'ocr/form-mark-detector/**'
+      - '.github/workflows/r34-f52-form-pixels.yml'
+permissions:
+  contents: read
+jobs:
+  pixel-fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Actual images, independent state fixtures and release latency smoke
+        run: cargo test --locked --release --manifest-path ocr/form-mark-detector/Cargo.toml --test pixel_marks -- --nocapture

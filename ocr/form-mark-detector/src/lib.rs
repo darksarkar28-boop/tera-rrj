@@ -1,15 +1,8 @@
 //! Feature `R34-F52`: Checkbox, Radio, Stamp & Signature Zone Detector (`ocr/form-mark-detector`).
 //!
-//! Deterministic ONNX RF-DETR-doc (Apache-2.0) object detector and state classifier for:
-//! - Checkboxes (`checked` / `unchecked` / `indeterminate`)
-//! - Radio buttons (`selected` / `unselected` with mutual-exclusion group validation)
-//! - Rubber stamps
-//! - Handwritten signature zones
-//!
-//! Enforces normalized audit bounding-box coordinates `[x0, y0, x1, y1]`, sub-30ms latency
-//! budget tracking, >98% checkbox state accuracy telemetry, adaptive Otsu thresholding fallback
-//! for faint scans (`scan_contrast < 0.35`), and full 4-layer production guarantees backed by
-//! `tera-rrj-kernel`.
+//! Legacy supplied-zone metadata lifecycle. Real CPU grayscale detection is
+//! provided separately by pixels::detect; this service does not dispatch it.
+pub mod pixels;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -140,7 +133,7 @@ fn default_model_id() -> String {
 }
 
 fn default_accuracy() -> f64 {
-    0.986
+    0.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,7 +217,13 @@ pub fn normalize_audit_bbox(bbox: [f64; 4]) -> Result<[f64; 4], KernelError> {
             "bbox requires x0 < x1 and y0 < y1".into(),
         ));
     }
-    Ok([round6(x0), round6(y0), round6(x1), round6(y1)])
+    let rounded = [round6(x0), round6(y0), round6(x1), round6(y1)];
+    if rounded[0] >= rounded[2] || rounded[1] >= rounded[3] {
+        return Err(KernelError::Validation(
+            "bbox collapses after normalization".into(),
+        ));
+    }
+    Ok(rounded)
 }
 
 /// Deterministic Otsu threshold computation maximizing between-class variance.
@@ -278,8 +277,9 @@ fn validate_zones(zones: &[FormZoneInput]) -> Result<(), KernelError> {
             "zones exceeds maximum of 2048 marks per page".into(),
         ));
     }
+    let mut ids = std::collections::HashSet::new();
     for zone in zones {
-        if zone.zone_id.trim().is_empty() {
+        if zone.zone_id.trim().is_empty() || !ids.insert(zone.zone_id.trim()) {
             return Err(KernelError::Validation("zone_id must be non-empty".into()));
         }
         normalize_audit_bbox(zone.bbox)?;
@@ -361,17 +361,17 @@ fn evaluate_zones(
     ),
     KernelError,
 > {
-    let adaptive_applied = scan_contrast < FAINT_SCAN_CONTRAST_THRESHOLD;
-    let otsu_threshold_level = if adaptive_applied {
+    // A supplied histogram may yield a numeric threshold; no image was
+    // thresholded. Never multiply caller fill values to manufacture evidence.
+    let adaptive_applied = false;
+    let otsu_threshold_level = if intensity_histogram.len() == 256
+        && intensity_histogram.iter().filter(|&&n| n > 0).count() >= 2
+    {
         Some(compute_otsu_threshold(intensity_histogram, scan_contrast))
     } else {
         None
     };
-    let contrast_gain_factor = if adaptive_applied {
-        round4((1.0 + (FAINT_SCAN_CONTRAST_THRESHOLD - scan_contrast) * 1.4).min(1.5))
-    } else {
-        1.0
-    };
+    let contrast_gain_factor = 1.0;
 
     let mut detected = Vec::with_capacity(zones.len());
     let mut radio_groups: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
@@ -400,7 +400,7 @@ fn evaluate_zones(
                 (None, Some(state), None)
             }
             FormZoneKind::RubberStamp => (None, None, None),
-            FormZoneKind::SignatureZone => (None, None, Some(effective_fill >= 0.12)),
+            FormZoneKind::SignatureZone => (None, None, None),
         };
 
         detected.push(DetectedFormZone {
@@ -454,6 +454,62 @@ pub struct FormMarkDetectorService {
     otel: Arc<OtelRingBuffer>,
 }
 
+fn mark_metadata_only(out: &mut FormMarkDetectorResponse) {
+    out.status = if out.degraded_mode {
+        "metadata_only_degraded"
+    } else {
+        "metadata_only"
+    }
+    .into();
+    out.model_id = "metadata_only".into();
+    out.model_license = "not_applicable".into();
+    out.checkbox_accuracy_estimate = 0.0;
+    out.accuracy_target_met = false;
+    out.latency_budget_met = false;
+    out.otsu.adaptive_threshold_applied = false;
+    out.otsu.contrast_gain_factor = 1.0;
+    out.execution_plan = vec![
+        "supplied_zone_metadata_validate".into(),
+        "metadata_mutex_check".into(),
+    ];
+    let mut groups: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
+    for zone in &mut out.detected_zones {
+        zone.otsu_enhanced = false;
+        zone.signature_present = None;
+        zone.effective_fill_ratio = zone.fill_ratio;
+        zone.checkbox_state =
+            (zone.kind == FormZoneKind::Checkbox).then(|| classify_checkbox(zone.fill_ratio));
+        zone.radio_state =
+            (zone.kind == FormZoneKind::RadioButton).then(|| classify_radio(zone.fill_ratio));
+        if zone.kind == FormZoneKind::RadioButton
+            && let Some(group_id) = zone
+                .group_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        {
+            let entry = groups.entry(group_id.to_string()).or_default();
+            entry.0 += 1;
+            if zone.radio_state == Some(RadioState::Selected) {
+                entry.1.push(zone.zone_id.clone());
+            }
+        }
+    }
+    out.radio_group_validations = groups
+        .into_iter()
+        .map(|(group_id, (option_count, selected_zone_ids))| {
+            let selected_count = selected_zone_ids.len();
+            RadioGroupValidation {
+                group_id,
+                option_count,
+                selected_count,
+                selected_zone_ids,
+                mutual_exclusion_valid: selected_count <= 1,
+            }
+        })
+        .collect();
+}
+
 impl FormMarkDetectorService {
     pub fn new(
         repo: Arc<WalEntityRepository>,
@@ -484,10 +540,8 @@ impl FormMarkDetectorService {
             compile_bounded_dag(dag)?.execution_order
         } else {
             vec![
-                "scan_contrast_otsu_gate".into(),
-                "rf_detr_doc_onnx_detect".into(),
-                "mark_state_classify_and_mutex_validate".into(),
-                "audit_bbox_normalize_seal".into(),
+                "supplied_zone_metadata_validate".into(),
+                "metadata_mutex_check".into(),
             ]
         };
 
@@ -508,9 +562,9 @@ impl FormMarkDetectorService {
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
         let status = if degraded {
-            "degraded_otsu_fallback".to_string()
+            "metadata_only_degraded".to_string()
         } else {
-            "detected".to_string()
+            "metadata_only".to_string()
         };
 
         let checkbox_count = detected_zones
@@ -543,13 +597,8 @@ impl FormMarkDetectorService {
         );
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, &id, idempotency_key);
-        chain.push("ADMITTED", "DETECTING", MODEL_ID);
-        if otsu.adaptive_threshold_applied {
-            chain.push("DETECTING", "OTSU_ENHANCED", "scan_contrast_below_0_35");
-            chain.push("OTSU_ENHANCED", &status, "rf_detr_doc_zones_sealed");
-        } else {
-            chain.push("DETECTING", &status, "rf_detr_doc_zones_sealed");
-        }
+        chain.push("ADMITTED", "METADATA", "supplied_zones");
+        chain.push("METADATA", &status, "metadata_zones_sealed");
 
         let latency_ms = start.elapsed().as_millis() as u64;
         let response = FormMarkDetectorResponse {
@@ -560,8 +609,8 @@ impl FormMarkDetectorService {
             status: status.clone(),
             document_id: req.document_id,
             page_number: req.page_number,
-            model_id: MODEL_ID.to_string(),
-            model_license: "Apache-2.0".to_string(),
+            model_id: "metadata_only".to_string(),
+            model_license: "not_applicable".to_string(),
             detected_zones,
             radio_group_validations,
             otsu,
@@ -569,11 +618,11 @@ impl FormMarkDetectorService {
             radio_count,
             stamp_count,
             signature_zone_count,
-            checkbox_accuracy_estimate: round4(req.checkbox_accuracy_estimate),
-            accuracy_target_met: req.checkbox_accuracy_estimate > TARGET_CHECKBOX_ACCURACY,
+            checkbox_accuracy_estimate: 0.0,
+            accuracy_target_met: false,
             latency_ms,
             latency_budget_ms: LATENCY_BUDGET_MS,
-            latency_budget_met: latency_ms < LATENCY_BUDGET_MS,
+            latency_budget_met: false,
             detection_digest_blake3,
             degraded_mode: degraded,
             execution_plan,
@@ -617,6 +666,7 @@ impl FormMarkDetectorService {
         out.status = record.status;
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
+        mark_metadata_only(&mut out);
         Ok((out, replayed))
     }
 
@@ -630,6 +680,7 @@ impl FormMarkDetectorService {
         out.status = record.status;
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
+        mark_metadata_only(&mut out);
         Ok(out)
     }
 
@@ -645,6 +696,7 @@ impl FormMarkDetectorService {
                 out.status = rec.status;
                 out.audit_checksum = rec.audit_checksum;
                 out.updated_at_ms = rec.updated_at_ms;
+                mark_metadata_only(&mut out);
                 Some(out)
             })
             .collect()
@@ -705,12 +757,20 @@ impl FormMarkDetectorService {
             current.otsu = otsu;
         } else if req.scan_contrast.is_some() {
             current.otsu.scan_contrast = round4(scan_contrast);
-            current.otsu.adaptive_threshold_applied = scan_contrast < FAINT_SCAN_CONTRAST_THRESHOLD;
-            current.otsu.otsu_threshold_level = if current.otsu.adaptive_threshold_applied {
-                Some(compute_otsu_threshold(&[], scan_contrast))
-            } else {
-                None
-            };
+            current.otsu.adaptive_threshold_applied = false;
+            current.otsu.otsu_threshold_level = None;
+            current.otsu.contrast_gain_factor = 1.0;
+        }
+
+        if enforce_mutex
+            && current
+                .radio_group_validations
+                .iter()
+                .any(|g| !g.mutual_exclusion_valid)
+        {
+            return Err(KernelError::Validation(
+                "metadata radio group violates mutual exclusion".into(),
+            ));
         }
 
         if let Some(acc) = req.checkbox_accuracy_estimate {
@@ -719,24 +779,24 @@ impl FormMarkDetectorService {
                     "checkbox_accuracy_estimate must be within [0.0, 1.0]".into(),
                 ));
             }
-            current.checkbox_accuracy_estimate = round4(acc);
-            current.accuracy_target_met = acc > TARGET_CHECKBOX_ACCURACY;
+            current.checkbox_accuracy_estimate = 0.0;
+            current.accuracy_target_met = false;
         }
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
         current.degraded_mode = degraded;
         current.status = if degraded {
-            "degraded_otsu_fallback".to_string()
+            "metadata_only_degraded".to_string()
         } else {
-            "detected".to_string()
+            "metadata_only".to_string()
         };
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, id, &current.audit_checksum);
         chain.push("UPDATED", &current.status, "form_zones_reclassified");
         current.audit_checksum = chain.head().to_string();
         current.latency_ms = start.elapsed().as_millis() as u64;
-        current.latency_budget_met = current.latency_ms < LATENCY_BUDGET_MS;
+        current.latency_budget_met = false;
         current.updated_at_ms = ts;
 
         let payload_json = serde_json::to_string(&current)?;
@@ -881,19 +941,19 @@ mod tests {
     }
 
     #[test]
-    fn detects_checkbox_radio_stamp_and_signature_zones() {
+    fn supplied_zone_lifecycle_is_not_image_detection() {
         let (_dir, svc, ledger, _) = make_service();
         let (resp, replayed) = svc.create("t1", "idem-1", valid_req()).unwrap();
         assert!(!replayed);
         assert_eq!(resp.feature_id, FEATURE_ID);
-        assert_eq!(resp.model_id, MODEL_ID);
-        assert_eq!(resp.model_license, "Apache-2.0");
+        assert_eq!(resp.model_id, "metadata_only");
+        assert_eq!(resp.model_license, "not_applicable");
         assert_eq!(resp.checkbox_count, 3);
         assert_eq!(resp.radio_count, 2);
         assert_eq!(resp.stamp_count, 1);
         assert_eq!(resp.signature_zone_count, 1);
-        assert!(resp.accuracy_target_met);
-        assert!(resp.latency_budget_met);
+        assert!(!resp.accuracy_target_met);
+        assert!(!resp.latency_budget_met);
         assert!(!resp.otsu.adaptive_threshold_applied);
         assert_eq!(
             resp.detected_zones[0].checkbox_state,
@@ -915,7 +975,7 @@ mod tests {
             resp.detected_zones[4].radio_state,
             Some(RadioState::Unselected)
         );
-        assert_eq!(resp.detected_zones[6].signature_present, Some(true));
+        assert_eq!(resp.detected_zones[6].signature_present, None);
         assert_eq!(resp.radio_group_validations.len(), 1);
         assert!(resp.radio_group_validations[0].mutual_exclusion_valid);
         assert_eq!(resp.detection_digest_blake3.len(), 64);
@@ -923,7 +983,7 @@ mod tests {
     }
 
     #[test]
-    fn faint_scan_triggers_adaptive_otsu_thresholding() {
+    fn supplied_histogram_cannot_claim_pixel_enhancement() {
         let (_dir, svc, _, _) = make_service();
         let mut hist = vec![0u32; 256];
         hist[45] = 500;
@@ -934,13 +994,13 @@ mod tests {
         req.zones[0].fill_ratio = 0.36;
 
         let (resp, _) = svc.create("t1", "idem-otsu", req).unwrap();
-        assert!(resp.otsu.adaptive_threshold_applied);
+        assert!(!resp.otsu.adaptive_threshold_applied);
         assert!(resp.otsu.otsu_threshold_level.is_some());
-        assert!(resp.otsu.contrast_gain_factor > 1.0);
-        assert!(resp.detected_zones[0].otsu_enhanced);
+        assert_eq!(resp.otsu.contrast_gain_factor, 1.0);
+        assert!(!resp.detected_zones[0].otsu_enhanced);
         assert_eq!(
             resp.detected_zones[0].checkbox_state,
-            Some(CheckboxState::Checked)
+            Some(CheckboxState::Indeterminate)
         );
     }
 
@@ -953,6 +1013,20 @@ mod tests {
             svc.create("t1", "idem-rad-err", req),
             Err(KernelError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn rejects_duplicate_ids_and_collapsed_bboxes() {
+        let (_dir, svc, _, _) = make_service();
+        let mut req = valid_req();
+        req.zones[1].zone_id = req.zones[0].zone_id.clone();
+        assert!(svc.create("t1", "duplicate-zone", req).is_err());
+        assert!(normalize_audit_bbox([0.2, 0.2, 0.20000001, 0.3]).is_err());
+        let mut req = valid_req();
+        req.checkbox_accuracy_estimate = 1.0;
+        let (response, _) = svc.create("t1", "metadata-proof", req).unwrap();
+        assert!(!response.accuracy_target_met);
+        assert_eq!(response.status, "metadata_only");
     }
 
     #[test]
@@ -1014,7 +1088,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(upd.version, 2);
-        assert!(upd.otsu.adaptive_threshold_applied);
+        assert!(!upd.otsu.adaptive_threshold_applied);
+        assert!(!upd.accuracy_target_met);
+        assert!(!upd.latency_budget_met);
 
         let stale = svc.update(
             "t1",
@@ -1031,12 +1107,12 @@ mod tests {
     }
 
     #[test]
-    fn degraded_mode_falls_back_to_otsu() {
+    fn degraded_metadata_does_not_claim_otsu_inference() {
         let (_dir, svc, _, resilience) = make_service();
         resilience.set_tenant_degraded("t1", true);
         let (resp, _) = svc.create("t1", "i-deg", valid_req()).unwrap();
         assert!(resp.degraded_mode);
-        assert_eq!(resp.status, "degraded_otsu_fallback");
+        assert_eq!(resp.status, "metadata_only_degraded");
     }
 
     #[test]
