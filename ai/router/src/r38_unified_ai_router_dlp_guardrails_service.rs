@@ -2,7 +2,7 @@
 
 use crate::r38_unified_ai_router_dlp_guardrails_schema::{
     AiRouteRequest, AiRouteResponse, AiRouteUpdateRequest, EVENT_TYPE, FEATURE_ID, ParetoCandidate,
-    ROUTE_ALIAS, SCHEMA_VERSION_V2, default_ai_router_dag,
+    ROUTE_ALIAS, RouteConstraints, SCHEMA_VERSION_V2, default_ai_router_dag, validate_dlp_mode,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -23,7 +23,7 @@ pub struct ModelCatalogEntry {
     pub quality_score: f32,
 }
 
-const MODEL_CATALOG: [ModelCatalogEntry; 6] = [
+const MODEL_CATALOG: [ModelCatalogEntry; 5] = [
     ModelCatalogEntry {
         model_id: "local-tesseract-ocr",
         cost_per_1k_tokens_microusd: 10,
@@ -35,12 +35,6 @@ const MODEL_CATALOG: [ModelCatalogEntry; 6] = [
         cost_per_1k_tokens_microusd: 25,
         base_latency_ms: 80,
         quality_score: 0.76,
-    },
-    ModelCatalogEntry {
-        model_id: "surya-layout-v2",
-        cost_per_1k_tokens_microusd: 60,
-        base_latency_ms: 140,
-        quality_score: 0.83,
     },
     ModelCatalogEntry {
         model_id: "deepseek-vlm-fast",
@@ -61,6 +55,33 @@ const MODEL_CATALOG: [ModelCatalogEntry; 6] = [
         quality_score: 0.98,
     },
 ];
+
+/// Roadmap F79 explicitly quarantines these model families. Exact catalog IDs
+/// are also required: unknown aliases never become eligible by omission.
+fn quarantined_model(id: &str) -> bool {
+    let normalized = id.to_ascii_lowercase();
+    ["surya", "marker", "chandra", "hunyuan"]
+        .iter()
+        .any(|family| normalized.contains(family))
+}
+
+fn eligible_model(id: &str) -> bool {
+    !quarantined_model(id) && MODEL_CATALOG.iter().any(|m| m.model_id == id)
+}
+
+fn validate_candidate_models(models: &[String]) -> Result<(), KernelError> {
+    if models.len() > MODEL_CATALOG.len() {
+        return Err(KernelError::Validation("too many candidate models".into()));
+    }
+    for (index, id) in models.iter().enumerate() {
+        if !eligible_model(id) || models[..index].contains(id) {
+            return Err(KernelError::Validation(
+                "unknown, quarantined or duplicate candidate model".into(),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Returns the built-in AI routing model catalog.
 #[must_use]
@@ -154,6 +175,7 @@ fn redact_case_insensitive_kv(input: &str, key_with_eq: &str) -> (String, bool) 
 
 /// Scans `prompt` for secret tokens and PII keywords, enforcing `block`, `redact`, or `audit`.
 pub fn scan_and_apply_dlp(prompt: &str, dlp_mode: &str) -> Result<DlpScanResult, KernelError> {
+    validate_dlp_mode(dlp_mode)?;
     let mut patterns = Vec::new();
     let mut working = prompt.to_string();
 
@@ -252,37 +274,25 @@ fn estimate_candidate(entry: ModelCatalogEntry, prompt_length_tokens: u32) -> Pa
     }
 }
 
-fn local_fallback_candidate(prompt_length_tokens: u32) -> ParetoCandidate {
-    let entry = MODEL_CATALOG
-        .iter()
-        .copied()
-        .find(|m| m.model_id == FALLBACK_LOCAL_MODEL)
-        .expect("local fallback model exists in catalog");
-    estimate_candidate(entry, prompt_length_tokens)
-}
-
 fn select_optimal_candidate(
     frontier: &[ParetoCandidate],
-    max_cost_microusd: u64,
-    max_latency_ms: u32,
-    min_quality_score: f32,
-    prompt_length_tokens: u32,
+    limits: &RouteConstraints,
     tenant_degraded: bool,
-) -> (ParetoCandidate, bool) {
-    if tenant_degraded {
-        return (local_fallback_candidate(prompt_length_tokens), true);
-    }
-
+) -> Result<(ParetoCandidate, bool), KernelError> {
     let mut feasible: Vec<&ParetoCandidate> = frontier
         .iter()
         .filter(|c| {
-            !c.dominated
-                && c.est_cost_microusd <= max_cost_microusd
-                && c.est_latency_ms <= max_latency_ms
-                && c.quality_score >= min_quality_score
+            eligible_model(&c.model_id)
+                && (if tenant_degraded {
+                    c.model_id == FALLBACK_LOCAL_MODEL
+                } else {
+                    !c.dominated
+                })
+                && c.est_cost_microusd <= limits.max_cost_microusd
+                && c.est_latency_ms <= limits.max_latency_ms
+                && c.quality_score >= limits.min_quality_score
         })
         .collect();
-
     feasible.sort_by(|a, b| {
         b.quality_score
             .total_cmp(&a.quality_score)
@@ -290,12 +300,12 @@ fn select_optimal_candidate(
             .then_with(|| a.est_latency_ms.cmp(&b.est_latency_ms))
             .then_with(|| a.model_id.cmp(&b.model_id))
     });
-
-    if let Some(best) = feasible.first() {
-        ((*best).clone(), false)
-    } else {
-        (local_fallback_candidate(prompt_length_tokens), true)
-    }
+    feasible
+        .first()
+        .map(|best| ((*best).clone(), tenant_degraded))
+        .ok_or_else(|| {
+            KernelError::Validation("no eligible model satisfies all route limits".into())
+        })
 }
 
 fn blake3_prompt_digest(prompt: &str) -> String {
@@ -336,6 +346,7 @@ impl AiRouterService {
             return Err(KernelError::Validation("invalid Idempotency-Key".into()));
         }
         req.validate()?;
+        validate_candidate_models(&req.candidate_models)?;
         self.resilience.check_rate_limit(tenant_id, now_ms())?;
 
         let dag_spec = req.dag.clone().unwrap_or_else(default_ai_router_dag);
@@ -344,45 +355,34 @@ impl AiRouterService {
         let dlp = scan_and_apply_dlp(&req.prompt_summary, &req.dlp_mode)?;
         let prompt_blake3 = blake3_prompt_digest(&dlp.sanitized_prompt);
 
-        let catalog_candidates: Vec<ParetoCandidate> = if req.candidate_models.is_empty() {
-            MODEL_CATALOG
-                .iter()
-                .copied()
-                .map(|m| estimate_candidate(m, req.prompt_length_tokens))
-                .collect()
-        } else {
-            let matched: Vec<ParetoCandidate> = MODEL_CATALOG
-                .iter()
-                .copied()
-                .filter(|m| req.candidate_models.iter().any(|c| c == m.model_id))
-                .map(|m| estimate_candidate(m, req.prompt_length_tokens))
-                .collect();
-            if matched.is_empty() {
-                return Err(KernelError::Validation(
-                    "no recognized candidate_models found in AI router catalog".into(),
-                ));
-            }
-            matched
-        };
-
+        let catalog_candidates = MODEL_CATALOG
+            .iter()
+            .copied()
+            .filter(|m| {
+                eligible_model(m.model_id)
+                    && (req.candidate_models.is_empty()
+                        || req.candidate_models.iter().any(|c| c == m.model_id))
+            })
+            .map(|m| estimate_candidate(m, req.prompt_length_tokens))
+            .collect();
         let pareto_frontier = compute_pareto_frontier(catalog_candidates);
         let tenant_degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, now_ms());
-
-        let (selected, degraded_fallback) = select_optimal_candidate(
-            &pareto_frontier,
-            req.max_cost_microusd,
-            req.max_latency_ms,
-            req.min_quality_score,
-            req.prompt_length_tokens,
-            tenant_degraded,
-        );
-
-        let status = if degraded_fallback {
-            "degraded_completed".to_string()
-        } else {
-            "completed".to_string()
+        let limits = RouteConstraints {
+            max_cost_microusd: req.max_cost_microusd,
+            max_latency_ms: req.max_latency_ms,
+            min_quality_score: req.min_quality_score,
         };
+        let (selected, degraded_fallback) =
+            select_optimal_candidate(&pareto_frontier, &limits, tenant_degraded)?;
+
+        // This adapter estimates routing metadata; no model has executed.
+        let status = if degraded_fallback {
+            "degraded_planned"
+        } else {
+            "planned"
+        }
+        .to_string();
 
         let fp = req.canonical_fingerprint();
         let job_id = match req.id.as_deref() {
@@ -443,6 +443,7 @@ impl AiRouterService {
             dlp_blocked_patterns: dlp.detected_patterns,
             prompt_blake3,
             pareto_frontier,
+            route_constraints: Some(limits),
             degraded_fallback,
             execution_plan,
             audit_checksum: chain.head().to_string(),
@@ -472,6 +473,15 @@ impl AiRouterService {
         }
 
         let mut final_resp: AiRouteResponse = serde_json::from_str(&stored.payload_json)?;
+        if is_replay
+            && (final_resp.selected_model != response.selected_model
+                || final_resp.degraded_fallback != response.degraded_fallback
+                || final_resp.route_constraints != response.route_constraints)
+        {
+            return Err(KernelError::IdempotencyConflict(
+                "stored plan differs from current policy; submit a new routing request".into(),
+            ));
+        }
         final_resp.version = stored.version;
         final_resp.created_at_ms = stored.created_at_ms;
         final_resp.updated_at_ms = stored.updated_at_ms;
@@ -528,39 +538,50 @@ impl AiRouterService {
         let existing = self.get(tenant_id, id)?;
         let mut updated = existing.clone();
 
-        if let Some(mode) = req.dlp_mode {
-            updated.dlp_mode = mode;
-        }
-        if let Some(new_cap) = req.max_cost_microusd
-            && updated.est_cost_microusd > new_cap
-        {
-            let mut affordable: Vec<&ParetoCandidate> = updated
-                .pareto_frontier
-                .iter()
-                .filter(|c| !c.dominated && c.est_cost_microusd <= new_cap)
-                .collect();
-            affordable.sort_by(|a, b| {
-                b.quality_score
-                    .total_cmp(&a.quality_score)
-                    .then_with(|| a.est_cost_microusd.cmp(&b.est_cost_microusd))
-                    .then_with(|| a.est_latency_ms.cmp(&b.est_latency_ms))
-                    .then_with(|| a.model_id.cmp(&b.model_id))
+        if req.expected_version != existing.version {
+            return Err(KernelError::VersionConflict {
+                expected: req.expected_version,
+                actual: existing.version,
             });
-            if let Some(best) = affordable.first() {
-                updated.selected_model = best.model_id.clone();
-                updated.est_cost_microusd = best.est_cost_microusd;
-                updated.est_latency_ms = best.est_latency_ms;
-                updated.quality_score = best.quality_score;
-            } else {
-                let fallback = local_fallback_candidate(1);
-                updated.selected_model = fallback.model_id;
-                updated.est_cost_microusd = fallback.est_cost_microusd;
-                updated.est_latency_ms = fallback.est_latency_ms;
-                updated.quality_score = fallback.quality_score;
-                updated.degraded_fallback = true;
-                updated.status = "degraded_completed".to_string();
-            }
         }
+        if req
+            .dlp_mode
+            .as_ref()
+            .is_some_and(|mode| mode != &existing.dlp_mode)
+        {
+            // Only a digest of the scanned prompt was retained, so a different
+            // DLP policy cannot honestly be applied to this existing record.
+            return Err(KernelError::Validation(
+                "DLP changes require a new routing request with the original prompt".into(),
+            ));
+        }
+        let mut limits = existing.route_constraints.clone().ok_or_else(|| {
+            KernelError::Validation("legacy trace requires new routing request".into())
+        })?;
+        if let Some(new_cap) = req.max_cost_microusd {
+            if new_cap > limits.max_cost_microusd {
+                return Err(KernelError::Validation(
+                    "relaxing cost limits requires a new routing request".into(),
+                ));
+            }
+            limits.max_cost_microusd = new_cap;
+        }
+        let tenant_degraded = self.resilience.is_tenant_degraded(tenant_id)
+            || self.resilience.is_circuit_open(tenant_id, now_ms());
+        let (selected, degraded) =
+            select_optimal_candidate(&updated.pareto_frontier, &limits, tenant_degraded)?;
+        updated.selected_model = selected.model_id;
+        updated.est_cost_microusd = selected.est_cost_microusd;
+        updated.est_latency_ms = selected.est_latency_ms;
+        updated.quality_score = selected.quality_score;
+        updated.degraded_fallback = degraded;
+        updated.status = if degraded {
+            "degraded_planned"
+        } else {
+            "planned"
+        }
+        .into();
+        updated.route_constraints = Some(limits);
 
         let seq = (updated.transitions.len() as u32) + 1;
         let ts = now_ms();

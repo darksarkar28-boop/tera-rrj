@@ -43,6 +43,14 @@ pub struct ParetoCandidate {
     pub dominated: bool,
 }
 
+/// Original routing limits, persisted so a later update cannot bypass them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RouteConstraints {
+    pub max_cost_microusd: u64,
+    pub max_latency_ms: u32,
+    pub min_quality_score: f32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AiRouteResponse {
     pub id: String,
@@ -57,6 +65,8 @@ pub struct AiRouteResponse {
     pub dlp_blocked_patterns: Vec<String>,
     pub prompt_blake3: String,
     pub pareto_frontier: Vec<ParetoCandidate>,
+    #[serde(default)]
+    pub route_constraints: Option<RouteConstraints>,
     pub degraded_fallback: bool,
     pub execution_plan: CompiledDag,
     pub audit_checksum: String,
@@ -107,6 +117,7 @@ impl AiRouteRequest {
         };
         let payload = serde_json::json!({
             "schema_version": SCHEMA_VERSION_V2,
+            "routing_policy_revision": 2,
             "id": self.id,
             "prompt_summary": self.prompt_summary,
             "prompt_length_tokens": self.prompt_length_tokens,

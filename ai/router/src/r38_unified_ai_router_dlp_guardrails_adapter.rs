@@ -95,10 +95,11 @@ mod tests {
         assert!(!replay);
         assert!(!resp.degraded_fallback);
         assert_eq!(resp.selected_model, "gemini-2.5-flash");
-        assert_eq!(resp.pareto_frontier.len(), 6);
+        assert_eq!(resp.pareto_frontier.len(), 5);
+        assert_eq!(resp.status, "planned");
         assert!(verify_audit_chain(&resp.transitions));
 
-        // Tighter cap (80 microUSD, 160ms) selects surya-layout-v2 (60 microUSD, 142ms, q=0.83).
+        // Tighter cap selects the remaining eligible PaddleOCR estimate.
         let mut tight = base_request("Extract receipt line items", "audit");
         tight.max_cost_microusd = 80;
         tight.max_latency_ms = 160;
@@ -107,7 +108,7 @@ mod tests {
             .create("tenant-a", "idem-pareto-2", tight)
             .expect("tight route");
         assert!(!tight_resp.degraded_fallback);
-        assert_eq!(tight_resp.selected_model, "surya-layout-v2");
+        assert_eq!(tight_resp.selected_model, "paddleocr-v4");
 
         // Direct Pareto dominance check: dominated candidate is flagged.
         let frontier = compute_pareto_frontier(vec![
@@ -298,14 +299,14 @@ mod tests {
                 &created.id,
                 AiRouteUpdateRequest {
                     expected_version: 1,
-                    dlp_mode: Some("redact".into()),
+                    dlp_mode: None,
                     max_cost_microusd: Some(50),
                     status_note: Some("tightened cost budget".into()),
                 },
             )
             .expect("update");
         assert_eq!(updated.version, 2);
-        assert_eq!(updated.dlp_mode, "redact");
+        assert_eq!(updated.dlp_mode, "audit");
         assert_eq!(updated.selected_model, "paddleocr-v4");
         assert!(verify_audit_chain(&updated.transitions));
     }
@@ -352,26 +353,20 @@ mod tests {
         let (adapter, _, resilience, _) = build_adapter(dir.path(), 2.0, 100);
 
         resilience.set_tenant_degraded("tenant-a", true);
+        let mut local = base_request("Process invoice during outage", "block");
+        local.min_quality_score = 0.60;
         let (deg_resp, _) = adapter
             .service
-            .create(
-                "tenant-a",
-                "idem-deg-1",
-                base_request("Process invoice during outage", "block"),
-            )
+            .create("tenant-a", "idem-deg-1", local.clone())
             .expect("degraded fallback");
         assert!(deg_resp.degraded_fallback);
         assert_eq!(deg_resp.selected_model, FALLBACK_LOCAL_MODEL);
-        assert_eq!(deg_resp.status, "degraded_completed");
+        assert_eq!(deg_resp.status, "degraded_planned");
 
         // Second request consumes remaining token in capacity=2.0 bucket.
         adapter
             .service
-            .create(
-                "tenant-a",
-                "idem-deg-2",
-                base_request("Second request under burst", "block"),
-            )
+            .create("tenant-a", "idem-deg-2", local)
             .expect("second request");
 
         // Third request hits per-tenant 429 rate limit.
@@ -469,5 +464,233 @@ mod tests {
         assert_eq!(telemetry.len(), 1);
         assert_eq!(telemetry[0].action, "create");
         assert_eq!(telemetry[0].tenant_id, "tenant-a");
+    }
+    #[test]
+    fn quarantined_and_unknown_models_fail_even_in_mixed_allowlist() {
+        let dir = tempdir().unwrap();
+        let (adapter, ledger, _, _) = build_adapter(dir.path(), 100.0, 100);
+        for (index, name) in [
+            "Surya-layout-v2",
+            "datalab/marker",
+            "Chandra-OCR-2",
+            "Tencent/HunyuanOCR",
+            "not-in-catalog",
+            "gemini-2.5-flash",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut req = base_request("Synthetic invoice", "block");
+            req.candidate_models = vec!["gemini-2.5-flash".into(), (*name).into()];
+            assert_eq!(
+                adapter
+                    .service
+                    .create("tenant-a", &format!("bad-{index}"), req)
+                    .unwrap_err()
+                    .status_code(),
+                400
+            );
+        }
+        assert!(adapter.service.list("tenant-a").is_empty());
+        assert_eq!(ledger.tenant_total_units("tenant-a"), 0);
+    }
+
+    #[test]
+    fn no_feasible_route_does_not_bypass_limits_or_allowlist() {
+        let dir = tempdir().unwrap();
+        let (adapter, ledger, resilience, _) = build_adapter(dir.path(), 100.0, 100);
+        for degraded in [false, true] {
+            resilience.set_tenant_degraded("tenant-a", degraded);
+            let mut base = base_request("Synthetic invoice", "block");
+            base.min_quality_score = 0.60;
+            for (index, req) in [
+                AiRouteRequest {
+                    max_cost_microusd: 9,
+                    ..base.clone()
+                },
+                AiRouteRequest {
+                    max_latency_ms: 46,
+                    ..base.clone()
+                },
+                AiRouteRequest {
+                    min_quality_score: 0.99,
+                    ..base.clone()
+                },
+                AiRouteRequest {
+                    candidate_models: vec!["gemini-2.5-pro".into()],
+                    ..base.clone()
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(
+                    adapter
+                        .service
+                        .create("tenant-a", &format!("{degraded}-{index}"), req)
+                        .unwrap_err()
+                        .status_code(),
+                    400
+                );
+            }
+        }
+        assert!(adapter.service.list("tenant-a").is_empty());
+        assert_eq!(ledger.tenant_total_units("tenant-a"), 0);
+        let mut allowed = base_request("Synthetic invoice", "block");
+        allowed.min_quality_score = 0.60;
+        allowed.candidate_models = vec![FALLBACK_LOCAL_MODEL.into()];
+        let (plan, _) = adapter
+            .service
+            .create("tenant-a", "allowed", allowed)
+            .unwrap();
+        assert_eq!(plan.selected_model, FALLBACK_LOCAL_MODEL);
+        assert!(plan.degraded_fallback);
+    }
+
+    #[test]
+    fn update_cannot_relax_policy_or_retroactively_apply_dlp() {
+        let dir = tempdir().unwrap();
+        let (adapter, ledger, resilience, _) = build_adapter(dir.path(), 100.0, 100);
+        let request = base_request("Synthetic invoice", "audit");
+        let (plan, _) = adapter
+            .service
+            .create("tenant-a", "original", request.clone())
+            .unwrap();
+        for (mode, cap) in [
+            (Some("block".into()), None),
+            (None, Some(401)),
+            (None, Some(10)),
+        ] {
+            assert_eq!(
+                adapter
+                    .service
+                    .update(
+                        "tenant-a",
+                        &plan.id,
+                        AiRouteUpdateRequest {
+                            expected_version: 1,
+                            dlp_mode: mode,
+                            max_cost_microusd: cap,
+                            status_note: None,
+                        }
+                    )
+                    .unwrap_err()
+                    .status_code(),
+                400
+            );
+        }
+        resilience.set_tenant_degraded("tenant-a", true);
+        assert!(
+            adapter
+                .service
+                .update(
+                    "tenant-a",
+                    &plan.id,
+                    AiRouteUpdateRequest {
+                        expected_version: 1,
+                        dlp_mode: None,
+                        max_cost_microusd: None,
+                        status_note: None,
+                    }
+                )
+                .is_err()
+        );
+        assert!(
+            adapter
+                .service
+                .create("tenant-a", "original", request)
+                .is_err()
+        );
+        let unchanged = adapter.service.get("tenant-a", &plan.id).unwrap();
+        assert_eq!(unchanged.version, 1);
+        assert_eq!(unchanged.selected_model, plan.selected_model);
+        assert_eq!(ledger.tenant_total_units("tenant-a"), 1);
+        assert_eq!(
+            adapter
+                .service
+                .get("tenant-b", &plan.id)
+                .unwrap_err()
+                .status_code(),
+            404
+        );
+    }
+
+    #[test]
+    fn replay_does_not_return_stale_remote_plan_in_degraded_mode() {
+        let dir = tempdir().unwrap();
+        let (adapter, ledger, resilience, _) = build_adapter(dir.path(), 100.0, 100);
+        let mut req = base_request("Synthetic invoice", "block");
+        req.min_quality_score = 0.60;
+        let (original, _) = adapter
+            .service
+            .create("tenant-a", "original", req.clone())
+            .unwrap();
+        assert_eq!(original.selected_model, "gemini-2.5-flash");
+        resilience.set_tenant_degraded("tenant-a", true);
+        assert_eq!(
+            adapter
+                .service
+                .create("tenant-a", "original", req.clone())
+                .unwrap_err()
+                .status_code(),
+            409
+        );
+        let (plan, _) = adapter.service.create("tenant-a", "new", req).unwrap();
+        assert_eq!(plan.selected_model, FALLBACK_LOCAL_MODEL);
+        assert_eq!(ledger.tenant_total_units("tenant-a"), 2);
+    }
+    #[test]
+    fn tightened_limits_survive_reopen_and_cannot_be_relaxed() {
+        let dir = tempdir().unwrap();
+        let (adapter, ledger, _, _) = build_adapter(dir.path(), 100.0, 100);
+        let (plan, _) = adapter
+            .service
+            .create(
+                "tenant-a",
+                "persisted",
+                base_request("Synthetic invoice", "block"),
+            )
+            .unwrap();
+        let (tenant, id) = ("tenant-a", plan.id.as_str());
+        let updated = adapter
+            .service
+            .update(
+                tenant,
+                id,
+                AiRouteUpdateRequest {
+                    expected_version: 1,
+                    dlp_mode: None,
+                    max_cost_microusd: Some(50),
+                    status_note: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.selected_model, "paddleocr-v4");
+        drop(adapter);
+        drop(ledger);
+        let (reopened, ledger, _, _) = build_adapter(dir.path(), 100.0, 100);
+        let persisted = reopened.service.get(tenant, id).unwrap();
+        assert_eq!(persisted.route_constraints.unwrap().max_cost_microusd, 50);
+        for cap in [51, 10] {
+            assert_eq!(
+                reopened
+                    .service
+                    .update(
+                        tenant,
+                        id,
+                        AiRouteUpdateRequest {
+                            expected_version: 2,
+                            dlp_mode: None,
+                            max_cost_microusd: Some(cap),
+                            status_note: None,
+                        }
+                    )
+                    .unwrap_err()
+                    .status_code(),
+                400
+            );
+        }
+        assert_eq!(reopened.service.get(tenant, id).unwrap().version, 2);
+        assert_eq!(ledger.tenant_total_units(tenant), 1);
     }
 }
