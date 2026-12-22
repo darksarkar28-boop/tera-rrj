@@ -1,9 +1,10 @@
 //! Feature `R34-F46`: Structure-Aware RAG Chunker & R24 Direct Push (`ocr/rag-chunker`).
 //!
-//! Splits parsed document ASTs into heading- and table-aware chunks with repeating table headers,
-//! strict non-wildcard ACL tag enforcement, `>=24.0%` Recall@5 lift SLA tracking, and direct gRPC
-//! push to the R24 index with local AST spool fallback when degraded.
+//! The ast module performs actual local chunking. The legacy WAL service only
+//! records requested chunking configuration: it does not dispatch to R24 or
+//! independently measure retrieval quality.
 
+pub mod ast;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -130,7 +131,8 @@ pub fn validate_request(req: &RagChunkerRequest) -> Result<(), KernelError> {
     }
     for tag in &req.acl_tags {
         let trimmed = tag.trim();
-        if trimmed.is_empty() || trimmed == "*" || trimmed == "public:all" {
+        if trimmed.is_empty() || trimmed.contains('*') || trimmed.eq_ignore_ascii_case("public:all")
+        {
             return Err(KernelError::Validation(format!(
                 "invalid or overly permissive acl_tag: {tag}"
             )));
@@ -188,39 +190,39 @@ impl RagChunkerService {
             .id
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("f46-{}", &request_digest[..12]));
+            .unwrap_or_else(|| {
+                format!(
+                    "f46-{}",
+                    &blake3_hex(format!("{tenant_id}:{request_digest}").as_bytes())[..12]
+                )
+            });
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
-        let delivery_mode = if degraded {
-            "local_ast_spool_fallback".to_string()
-        } else {
-            "r24_grpc_direct_push".to_string()
-        };
+        // No AST or transport is mounted in this legacy metadata service.
+        let delivery_mode = "not_dispatched".to_string();
         let status = if degraded {
-            "degraded_local_spool".to_string()
+            "metadata_only_degraded".to_string()
         } else {
-            "completed".to_string()
+            "metadata_only".to_string()
         };
 
-        let chunk_manifest_blake3 = blake3_hex(
-            format!(
-                "{}:{}:{}:{}:{}:{}:{}:{:.3}",
-                tenant_id,
-                req.document_id,
-                req.r24_target_index,
-                req.max_chunk_tokens,
-                req.heading_depth,
-                req.acl_tags.join(","),
-                delivery_mode,
-                req.recall_at_5_lift_pct
-            )
-            .as_bytes(),
-        );
+        // Compatibility field: this is a configuration digest, not the real
+        // content-bound manifest returned by ast::chunk_document.
+        let chunk_manifest_blake3 = blake3_hex(&serde_json::to_vec(&(
+            "f46-metadata-v1",
+            tenant_id,
+            &req.document_id,
+            &req.r24_target_index,
+            req.max_chunk_tokens,
+            req.heading_depth,
+            &req.acl_tags,
+            req.repeat_table_headers,
+            req.recall_at_5_lift_pct,
+        ))?);
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, &id, idempotency_key);
-        chain.push("SEGMENTED", "TAGGED", &delivery_mode);
-        chain.push("TAGGED", &status, "acl_manifest_verified");
+        chain.push("CONFIG_VALIDATED", &status, &delivery_mode);
 
         let latency_ms = start.elapsed().as_millis() as u64;
         let response = RagChunkerResponse {
@@ -236,7 +238,7 @@ impl RagChunkerService {
             acl_tags: req.acl_tags,
             repeat_table_headers: req.repeat_table_headers,
             recall_at_5_lift_pct: req.recall_at_5_lift_pct,
-            sla_met: req.recall_at_5_lift_pct >= RECALL_AT_5_LIFT_SLA_PCT,
+            sla_met: false,
             delivery_mode,
             chunk_manifest_blake3,
             degraded_mode: degraded,
@@ -332,39 +334,33 @@ impl RagChunkerService {
         if let Some(lift) = req.recall_at_5_lift_pct {
             validate_recall_lift(lift)?;
             current.recall_at_5_lift_pct = lift;
-            current.sla_met = lift >= RECALL_AT_5_LIFT_SLA_PCT;
+            current.sla_met = false;
         }
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
         current.degraded_mode = degraded;
-        current.delivery_mode = if degraded {
-            "local_ast_spool_fallback".to_string()
-        } else {
-            "r24_grpc_direct_push".to_string()
-        };
+        current.sla_met = false;
+        current.delivery_mode = "not_dispatched".to_string();
         current.status = if degraded {
-            "degraded_local_spool".to_string()
+            "metadata_only_degraded".to_string()
         } else {
-            "completed".to_string()
+            "metadata_only".to_string()
         };
-        current.chunk_manifest_blake3 = blake3_hex(
-            format!(
-                "{}:{}:{}:{}:{}:{}:{}:{:.3}",
-                tenant_id,
-                current.document_id,
-                current.r24_target_index,
-                current.max_chunk_tokens,
-                current.heading_depth,
-                current.acl_tags.join(","),
-                current.delivery_mode,
-                current.recall_at_5_lift_pct
-            )
-            .as_bytes(),
-        );
+        current.chunk_manifest_blake3 = blake3_hex(&serde_json::to_vec(&(
+            "f46-metadata-v1",
+            tenant_id,
+            &current.document_id,
+            &current.r24_target_index,
+            current.max_chunk_tokens,
+            current.heading_depth,
+            &current.acl_tags,
+            current.repeat_table_headers,
+            current.recall_at_5_lift_pct,
+        ))?);
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, id, &current.audit_checksum);
-        chain.push("UPDATED", &current.status, "rechunk_manifest");
+        chain.push("UPDATED", &current.status, "metadata_config_updated");
         current.audit_checksum = chain.head().to_string();
         current.latency_ms = start.elapsed().as_millis() as u64;
         current.updated_at_ms = ts;
@@ -441,13 +437,14 @@ mod tests {
     }
 
     #[test]
-    fn creates_chunk_batch_meeting_recall_sla() {
+    fn metadata_only_never_claims_recall_or_delivery() {
         let (_dir, svc, ledger, _) = make_service();
         let (resp, replayed) = svc.create("t1", "idem-1", valid_req()).unwrap();
         assert!(!replayed);
         assert_eq!(resp.feature_id, FEATURE_ID);
-        assert!(resp.sla_met);
-        assert_eq!(resp.delivery_mode, "r24_grpc_direct_push");
+        assert!(!resp.sla_met);
+        assert_eq!(resp.delivery_mode, "not_dispatched");
+        assert_eq!(resp.status, "metadata_only");
         assert!(resp.repeat_table_headers);
         assert_eq!(resp.chunk_manifest_blake3.len(), 64);
         assert_eq!(ledger.tenant_total_units("t1"), 1);
@@ -460,7 +457,8 @@ mod tests {
         req.recall_at_5_lift_pct = 23.9;
         let (resp, _) = svc.create("t1", "idem-sla-miss", req).unwrap();
         assert!(!resp.sla_met);
-        assert_eq!(resp.delivery_mode, "r24_grpc_direct_push");
+        assert_eq!(resp.delivery_mode, "not_dispatched");
+        assert_eq!(resp.status, "metadata_only");
     }
 
     #[test]
@@ -607,7 +605,7 @@ mod tests {
             .unwrap();
         assert_eq!(upd.version, 2);
         assert_eq!(upd.max_chunk_tokens, 1024);
-        assert!(upd.sla_met);
+        assert!(!upd.sla_met);
 
         let stale = svc.update(
             "t1",
@@ -622,12 +620,13 @@ mod tests {
     }
 
     #[test]
-    fn degraded_mode_falls_back_to_local_ast_spool() {
+    fn degraded_mode_does_not_claim_local_spool() {
         let (_dir, svc, _, resilience) = make_service();
         resilience.set_tenant_degraded("t1", true);
         let (resp, _) = svc.create("t1", "i-deg", valid_req()).unwrap();
         assert!(resp.degraded_mode);
-        assert_eq!(resp.delivery_mode, "local_ast_spool_fallback");
+        assert_eq!(resp.delivery_mode, "not_dispatched");
+        assert_eq!(resp.status, "metadata_only_degraded");
     }
 
     #[test]
