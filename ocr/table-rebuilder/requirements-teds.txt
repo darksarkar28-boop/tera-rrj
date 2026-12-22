@@ -1,0 +1,2 @@
+# APTED wheel from PyPI; MIT licensed; no runtime dependencies.
+apted==1.0.3 --hash=sha256:74193369d023649d335269e67c4df07f922959e5ac2597de1b79af4e694150e8

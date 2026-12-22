@@ -88,3 +88,42 @@ rows beyond the apparent end. It does not identify
 arbitrary headers, irregular/multiline cells, or semantic table endings; use
 manual region selection when the automatic constraints do not fit. This mode
 also works with the bounded English OCR adapter.
+
+## Offline accuracy evaluation
+
+`table_teds.py` implements the plain-cell subset of the TEDS metric from
+[Zhong et al., Image-based table recognition: data, model, and evaluation](https://arxiv.org/abs/1911.10683),
+following the normalization convention of the
+[PubTabNet reference evaluator](https://github.com/ibm-aur-nlp/PubTabNet/blob/master/src/metric.py).
+The underlying ordered-tree edit distance is computed by the MIT-licensed
+[APTED](https://github.com/JoaoFelipe/apted) library. Changes in cell spans
+cost one edit; changed text is scored using normalized character edit distance.
+Similarity uses the larger number of table descendants as its denominator.
+For the Rust exporter's plain HTML, `th` is normalized to `td` while the row
+group stays part of the tree; inline/rich markup and noncanonical containers
+are deliberately out of scope. Use `--structure-only` for the version that
+ignores cell text.
+
+Install in an isolated environment:
+
+```bash
+python3 -m venv .teds-venv
+.teds-venv/bin/pip install --require-hashes --only-binary=:all: --no-deps -r ocr/table-rebuilder/requirements-teds.txt
+.teds-venv/bin/python ocr/table-rebuilder/table_teds.py < benchmark.json
+```
+
+Benchmark JSON is an object with a `samples` list. Each entry has a unique
+`id`, an independently annotated `reference` HTML table and an optional
+`prediction` HTML table. Missing/malformed predictions score zero; invalid or
+unsupported references and exhausted comparison budgets fail the benchmark
+rather than silently removing examples. Output contains the mean, count, and
+scores by sample ID, not the cell contents. Input bytes, tree sizes, text sizes,
+sample count and pair-comparison work are bounded. Score larger corpora in
+batches, combining means weighted by sample count.
+
+The hosted synthetic regression suite covers real digital PDF extraction,
+image-only English OCR extraction, and a structured merged-span fixture against
+independently specified reference HTML. These small fixtures test the evaluator
+and pipeline, not the roadmap's >97.5% target on representative financial/legal
+tables. Complex PDF layout, an approved labeled held-out corpus, and production
+integration are still required for an acceptance claim.
