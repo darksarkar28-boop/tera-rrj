@@ -1,8 +1,7 @@
 //! Feature `R34-F47`: Constrained JSON Schema Structured Extractor (`ocr/constrained-extract`).
 //!
-//! Enforces grammar-constrained decoding (`outlines` / `gbnf`) to guarantee schema-valid JSON
-//! output, mandatory PII schema masking, nullable review flagging below `0.7` confidence, and
-//! `>0.96` field-F1 SLA tracking.
+//! The legacy WAL service records requested configuration only; it cannot
+//! claim decoding or validation. The opt-in local extractor is in extract_schema.py.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -138,10 +137,17 @@ fn compute_extraction_digest(
     schema_valid: bool,
 ) -> String {
     blake3_hex(
-        format!(
-            "{tenant_id}:{document_id}:{schema_name}:{grammar_engine}:{min_field_confidence:.4}:{field_f1:.4}:{schema_valid}"
-        )
-        .as_bytes(),
+        &serde_json::to_vec(&(
+            "f47-metadata-v1",
+            tenant_id,
+            document_id,
+            schema_name,
+            grammar_engine,
+            min_field_confidence,
+            field_f1,
+            schema_valid,
+        ))
+        .unwrap_or_default(),
     )
 }
 
@@ -193,19 +199,24 @@ impl ConstrainedExtractService {
             .id
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("f47-{}", &request_digest[..12]));
+            .unwrap_or_else(|| {
+                format!(
+                    "f47-{}",
+                    &blake3_hex(format!("{tenant_id}:{request_digest}").as_bytes())[..12]
+                )
+            });
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
         let status = if degraded {
-            "degraded_cpu_grammar".to_string()
+            "metadata_only_degraded".to_string()
         } else {
-            "completed".to_string()
+            "metadata_only".to_string()
         };
 
         let grammar_engine = req.grammar_engine.trim().to_ascii_lowercase();
-        let nullable_review_flagged = req.min_field_confidence < NULLABLE_CONFIDENCE_THRESHOLD;
-        let sla_met = req.schema_valid && req.field_f1 > FIELD_F1_SLA_THRESHOLD;
+        let nullable_review_flagged = true;
+        let sla_met = false;
         let extraction_digest_blake3 = compute_extraction_digest(
             tenant_id,
             &req.document_id,
@@ -213,12 +224,11 @@ impl ConstrainedExtractService {
             &grammar_engine,
             req.min_field_confidence,
             req.field_f1,
-            req.schema_valid,
+            false,
         );
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, &id, idempotency_key);
-        chain.push("GRAMMAR_COMPILED", "DECODED", &grammar_engine);
-        chain.push("DECODED", &status, "schema_valid_pii_masked");
+        chain.push("CONFIG_VALIDATED", &status, &grammar_engine);
 
         let latency_ms = start.elapsed().as_millis() as u64;
         let response = ConstrainedExtractResponse {
@@ -233,8 +243,8 @@ impl ConstrainedExtractService {
             min_field_confidence: req.min_field_confidence,
             nullable_review_flagged,
             field_f1: req.field_f1,
-            schema_valid: req.schema_valid,
-            pii_schema_mask_enabled: req.pii_schema_mask_enabled,
+            schema_valid: false,
+            pii_schema_mask_enabled: false,
             sla_met,
             extraction_digest_blake3,
             degraded_mode: degraded,
@@ -331,21 +341,25 @@ impl ConstrainedExtractService {
         if let Some(conf) = req.min_field_confidence {
             validate_unit_score(conf, "min_field_confidence")?;
             current.min_field_confidence = conf;
-            current.nullable_review_flagged = conf < NULLABLE_CONFIDENCE_THRESHOLD;
+            current.nullable_review_flagged = true;
         }
         if let Some(f1) = req.field_f1 {
             validate_unit_score(f1, "field_f1")?;
             current.field_f1 = f1;
-            current.sla_met = current.schema_valid && f1 > FIELD_F1_SLA_THRESHOLD;
+            current.sla_met = false;
         }
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
         current.degraded_mode = degraded;
+        current.schema_valid = false;
+        current.pii_schema_mask_enabled = false;
+        current.sla_met = false;
+        current.nullable_review_flagged = true;
         current.status = if degraded {
-            "degraded_cpu_grammar".to_string()
+            "metadata_only_degraded".to_string()
         } else {
-            "completed".to_string()
+            "metadata_only".to_string()
         };
         current.extraction_digest_blake3 = compute_extraction_digest(
             tenant_id,
@@ -358,7 +372,7 @@ impl ConstrainedExtractService {
         );
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, id, &current.audit_checksum);
-        chain.push("UPDATED", &current.status, "schema_scores_refreshed");
+        chain.push("UPDATED", &current.status, "metadata_scores_refreshed");
         current.audit_checksum = chain.head().to_string();
         current.latency_ms = start.elapsed().as_millis() as u64;
         current.updated_at_ms = ts;
@@ -440,16 +454,17 @@ mod tests {
     }
 
     #[test]
-    fn creates_constrained_extraction_meeting_sla() {
+    fn metadata_only_cannot_claim_extraction_or_sla() {
         let (_dir, svc, ledger, _) = make_service();
         let (resp, replayed) = svc.create("t1", "idem-1", valid_req()).unwrap();
         assert!(!replayed);
         assert_eq!(resp.feature_id, FEATURE_ID);
         assert_eq!(resp.grammar_engine, "outlines");
-        assert!(resp.sla_met);
-        assert!(!resp.nullable_review_flagged);
-        assert!(resp.schema_valid);
-        assert!(resp.pii_schema_mask_enabled);
+        assert!(!resp.sla_met);
+        assert!(resp.nullable_review_flagged);
+        assert!(!resp.schema_valid);
+        assert!(!resp.pii_schema_mask_enabled);
+        assert_eq!(resp.status, "metadata_only");
         assert_eq!(resp.extraction_digest_blake3.len(), 64);
         assert_eq!(ledger.tenant_total_units("t1"), 1);
     }
@@ -600,7 +615,7 @@ mod tests {
         resilience.set_tenant_degraded("t1", true);
         let (resp, _) = svc.create("t1", "i-deg", valid_req()).unwrap();
         assert!(resp.degraded_mode);
-        assert_eq!(resp.status, "degraded_cpu_grammar");
+        assert_eq!(resp.status, "metadata_only_degraded");
     }
 
     #[test]
