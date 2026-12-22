@@ -119,3 +119,48 @@ The same ten synthetic fixtures now exercise all five primary ONNX model
 families and actual fallback, reporting independent CER. The measurements
 are not a substitute for representative held-out document evaluation or
 the roadmap's production acceptance target.
+
+## Full raster page detection (bounded single column)
+
+`recognize_page.py` adds actual
+[PP-OCRv6 small text detection ONNX](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx)
+to the same installer/manifest. It uses the upstream model's ImageNet
+normalization and DB probability-map threshold/score, then extracts bounded
+axis-aligned geometry with OpenCV, expands regions and maps their coordinates
+back to original image pixels. Closely spaced same-baseline regions are
+joined; visibly separated columns, overlapping ambiguous rows, rotated
+wide regions and vertical geometry are refused rather than guessed.
+This is a conservative axis-aligned subset of polygon DB postprocessing,
+not full layout analysis. The page is constrained to upright single-column
+text and explicit trusted language hints. Missed or faint text may not
+be detected; the result is not proof of completeness.
+
+The installer now verifies the detector model and its configuration along
+with all five recognition models; the wheel lock includes OpenCV Headless.
+Use the same provisioning commands as the line recognizer, then:
+
+```sh
+.onnx-venv/bin/python recognize_page.py --onnx-models onnx-models --models models \
+  --language chi_sim --language jpn --language eng < page.pgm
+```
+
+A single grayscale P5 raster is capped at 12M source pixels, a 960px model
+side, 256 detector regions and 12 output lines. Detection runs under CPU,
+address-space and wall limits, and each selected crop uses the verified
+line router with a whole-page deadline (75 seconds). A failed or timed-out
+child terminates its process group and the page emits no partial JSON.
+Results contain source dimensions, detector revision, ordered source-pixel
+`bbox_xyxy` rectangles, line text and actual recognition engine/fallback
+reason; no named document files are written. No model fetch occurs during
+inference. Missing/tampered detector artifacts fail; no fake boxes or
+unverified detector fallback are used.
+
+GitHub's independent page fixtures render three multi-line Hindi,
+Chinese/Japanese/English, and Punjabi pages without supplying line region
+metadata. The test measures character errors and box overlap with authored
+source rectangles and exercises actual unsupported-layout, blank, invalid
+and missing/tampered detector failures. These synthetic fixtures are
+separate from the ten same-line CER cases and are not evidence of the
+representative document SLA. Arbitrary page layouts, perspective correction,
+full PDF ingestion, automatic script estimation, secure hosted execution
+and R38/R39/R19/R24 contracts remain separate production integration work.

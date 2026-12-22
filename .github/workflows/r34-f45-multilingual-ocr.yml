@@ -41,3 +41,6 @@ jobs:
       - name: Exercise routed primary and fallback models against labeled images
         run: |
           PYTHONPATH="$RUNNER_TEMP/rrj-f45-onnx-deps" RRJ_ONNX_MODELS="$RUNNER_TEMP/rrj-f45-onnx" RRJ_TESSDATA_DIR="$RUNNER_TEMP/rrj-f45-models" python ocr/multilingual-sota/tests/test_onnx_line.py -v
+      - name: Detect real text lines and recognize bounded multilingual pages
+        run: |
+          PYTHONPATH="$RUNNER_TEMP/rrj-f45-onnx-deps" RRJ_ONNX_MODELS="$RUNNER_TEMP/rrj-f45-onnx" RRJ_TESSDATA_DIR="$RUNNER_TEMP/rrj-f45-models" python ocr/multilingual-sota/tests/test_onnx_page.py -v
