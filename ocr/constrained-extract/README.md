@@ -57,3 +57,40 @@ on that legacy response are caller estimates, not measured output.
 R38 vLLM constrained decoding, canonical R20/R38 schema routing and
 trusted policy, real DLP, authenticated endpoints and representative
 independent >96% field F1 acceptance remain outstanding.
+
+## Optional local grammar decoding (CPU)
+
+For the opt-in second-stage decoder, provision the official Apache-2.0
+Qwen2.5-0.5B-Instruct-GGUF Q4_K_M model at revision
+`9217f5db79a29953eb74d5343926648285ec7e67` (491400032 bytes,
+SHA-256 `74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db`)
+and the official llama.cpp b13608 Linux CPU archive
+(SHA-256 `91f1e2d449bc003a04ead3b46397f687ee998b3e28fb02378af2edfbcb6ddebd`).
+See the dedicated CI workflow for reproducible artifact provisioning. Keep
+the verified runtime and model in operator-controlled read-only storage.
+No artifacts are downloaded by the inference CLI.
+
+```sh
+python grammar_extract.py --schema schema.json --policy policy.json \
+  --binary /operator/llama-b13608/llama-completion --model /operator/model.gguf < ocr-lines.json
+```
+
+This starts a separate CPU process per request with anonymous prompt,
+schema and output descriptors (no socket or listening service), fixed
+context, generation limits, output size and a subprocess deadline. Only independently typed release-approved
+evidence is passed to the model; masked, unknown, sensitive-pattern and
+conflicting values are not forwarded. The model generates an actual
+JSON-schema-constrained object using llama.cpp's grammar sampler.
+The separate validator checks the decoded JSON against the original
+schema, then exact typed evidence grounding rejects inventions, omissions
+and altered values. A failed model or incomplete output produces no
+partial result and is not silently replaced by deterministic output.
+The baseline deterministic CLI remains available explicitly.
+
+This is a conservative **second-stage structuring** path, not an improved
+semantic OCR extractor: it cannot recover fields absent from explicit
+approved labels and inherits the baseline confidence heuristic. It is
+not vLLM/Outlines, a production authorization boundary, calibrated
+confidence, a hardened process sandbox, or proof of zero retention.
+Production R38/R20 integration and representative extraction evaluation
+remain open.
