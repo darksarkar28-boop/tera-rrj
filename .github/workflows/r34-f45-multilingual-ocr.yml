@@ -47,3 +47,6 @@ jobs:
       - name: Render and recognize actual scanned PDF ranges
         run: |
           PYTHONPATH="$RUNNER_TEMP/rrj-f45-onnx-deps" RRJ_ONNX_MODELS="$RUNNER_TEMP/rrj-f45-onnx" RRJ_TESSDATA_DIR="$RUNNER_TEMP/rrj-f45-models" python ocr/multilingual-sota/tests/test_pdf_recognition.py -v
+      - name: Verify bounded lexicon CTC search and real inference
+        run: |
+          PYTHONPATH="$RUNNER_TEMP/rrj-f45-onnx-deps" RRJ_ONNX_MODELS="$RUNNER_TEMP/rrj-f45-onnx" RRJ_TESSDATA_DIR="$RUNNER_TEMP/rrj-f45-models" python ocr/multilingual-sota/tests/test_ctc_lexicon.py -v

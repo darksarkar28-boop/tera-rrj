@@ -51,7 +51,7 @@ def inspect(pdf, seconds):
     return count
 
 
-def recognize_pdf(pdf, models, tessdata, languages, first, last):
+def recognize_pdf(pdf, models, tessdata, languages, first, last, lexicon=None):
     if (not 1 <= len(languages) <= MAX_LANGUAGES or len(set(languages)) != len(languages)
             or not set(languages) <= LANGUAGES):
         raise ValueError("unsupported language hints")
@@ -71,7 +71,7 @@ def recognize_pdf(pdf, models, tessdata, languages, first, last):
         if max(map(int, dims.split())) > RASTER_SIDE:
             raise ValueError("unexpected PDF raster dimensions")
         result = page(image, models, tessdata, languages,
-                      timeout=min(PAGE_TIMEOUT, deadline - time.monotonic()))
+                      timeout=min(PAGE_TIMEOUT, deadline - time.monotonic()), lexicon=lexicon)
         result["page_number"] = number
         results.append(result)
     if time.monotonic() > deadline:
@@ -87,13 +87,14 @@ def main():
     parser.add_argument("--onnx-models", type=Path, required=True)
     parser.add_argument("--models", type=Path, required=True)
     parser.add_argument("--language", choices=sorted(LANGUAGES), action="append", required=True)
+    parser.add_argument("--lexicon", type=Path)
     parser.add_argument("--first-page", type=int, default=1)
     parser.add_argument("--last-page", type=int, default=1)
     args = parser.parse_args()
     try:
         result = recognize_pdf(sys.stdin.buffer.read(MAX_PDF_BYTES + 1),
                                args.onnx_models, args.models, args.language,
-                               args.first_page, args.last_page)
+                               args.first_page, args.last_page, args.lexicon)
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except Exception:

@@ -14,6 +14,7 @@ import time
 import unicodedata
 
 from recognize import LANGUAGES, MAX_LANGUAGES, MAX_PIXELS, parse_pgm
+from ctc_lexicon import load_lexicon, rescore
 
 V6 = "PP-OCRv6_small_rec_onnx"
 ROUTES = {"hin": "devanagari_PP-OCRv5_mobile_rec_onnx",
@@ -36,7 +37,7 @@ def read_pinned(path, expected, limit):
     return data
 
 
-def primary(image, model_dir, name):
+def primary(image, model_dir, name, lexicon=None):
     # This runs only inside the resource-limited worker process.
     import numpy as np
     import onnxruntime as ort
@@ -99,7 +100,16 @@ def primary(image, model_dir, name):
     if not selection:
         return None
     score = float(probs[selection, tokens[selection]].mean())
-    text = "".join(dictionary[tokens[i]] for i in selection)
+    chosen = tuple(int(tokens[i]) for i in selection)
+    lexicon_status = "not_requested"
+    if lexicon is not None:
+        if name == ROUTES["ara"]:
+            # The model uses visual RTL order: logical lexicon paths do not
+            # reliably correspond to its token sequence.
+            lexicon_status = "unsupported_visual_rtl"
+        else:
+            chosen, lexicon_status = rescore(probs, dictionary, chosen, lexicon)
+    text = "".join(dictionary[token] for token in chosen)
     if name == ROUTES["ara"]:
         # The official Arabic model emits visual order. Restore RTL ordering
         # using the same bidi implementation as the upstream predictor.
@@ -109,14 +119,14 @@ def primary(image, model_dir, name):
     if not text or "\ufffd" in text or score < MIN_TOKEN_MEAN:
         return None
     return {"engine": name.removesuffix("_onnx") + "_onnx_cpu", "model_revision": entry["revision"],
-            "text": text, "mean_token_probability": score}
+            "text": text, "mean_token_probability": score, "lexicon_status": lexicon_status}
 
 
 def read_image():
     return parse_pgm(sys.stdin.buffer.read(MAX_PIXELS + 64))
 
 
-def route(image, languages, model_dir, tessdata):
+def route(image, languages, model_dir, tessdata, lexicon=None):
     if (not 1 <= len(languages) <= MAX_LANGUAGES or len(set(languages)) != len(languages)
             or not set(languages) <= LANGUAGES):
         raise ValueError("unsupported language set")
@@ -141,12 +151,14 @@ def route(image, languages, model_dir, tessdata):
         if all(present):
             env = {"LANG":"C.UTF-8", "PATH":"/usr/bin:/bin", "OMP_NUM_THREADS":"1",
                    "OPENBLAS_NUM_THREADS":"1", "PYTHONPATH":os.environ.get("PYTHONPATH", "")}
+            command = ["/usr/bin/prlimit", "--cpu=20:20", "--as=2147483648:2147483648",
+                     "--core=0:0", "--", sys.executable, str(Path(__file__).resolve()),
+                     "--worker", name, "--onnx-models", str(model_dir)]
+            if lexicon is not None:
+                command.extend(["--lexicon", str(lexicon)])
             try:
                 result = subprocess.run(
-                    ["/usr/bin/prlimit", "--cpu=20:20", "--as=2147483648:2147483648",
-                     "--core=0:0", "--", sys.executable, str(Path(__file__).resolve()),
-                     "--worker", name, "--onnx-models", str(model_dir)],
-                    input=image, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    command, input=image, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     timeout=25, check=False, env=env,
                 )
             except subprocess.TimeoutExpired:
@@ -170,6 +182,7 @@ def route(image, languages, model_dir, tessdata):
         raise ValueError("local fallback failed")
     parsed = json.loads(result.stdout)
     parsed["fallback_reason"] = reason
+    parsed["lexicon_status"] = "not_applied_fallback" if lexicon is not None else "not_requested"
     return parsed
 
 
@@ -178,19 +191,21 @@ def main():
     parser.add_argument("--onnx-models", type=Path, required=True)
     parser.add_argument("--models", type=Path, help="pinned Tesseract fallback model directory")
     parser.add_argument("--language", choices=sorted(LANGUAGES), action="append")
+    parser.add_argument("--lexicon", type=Path, help="operator-provisioned NFC JSON line lexicon")
     parser.add_argument("--worker", choices=sorted(set(ROUTES.values())), help=argparse.SUPPRESS)
     args = parser.parse_args()
     start = time.monotonic()
     try:
         image = read_image()
+        words = load_lexicon(args.lexicon) if args.lexicon is not None else None
         if args.worker:
-            result = primary(image, args.onnx_models, args.worker)
+            result = primary(image, args.onnx_models, args.worker, words)
             if result is None:
                 return 3
         else:
             if args.models is None or not args.language:
                 parser.error("models and language are required")
-            result = route(image, args.language, args.onnx_models, args.models)
+            result = route(image, args.language, args.onnx_models, args.models, args.lexicon)
         result["elapsed_ms"] = round((time.monotonic()-start)*1000)
         print(json.dumps(result, ensure_ascii=False))
         return 0

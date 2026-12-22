@@ -194,3 +194,29 @@ native/vector-text extraction, an externally sandboxed PDF parser, or
 guaranteed zero-retention. Untrusted PDFs require hardened OS isolation for
 hosted use. Layout, script selection, representative accuracy and
 authenticated production integration remain outstanding.
+
+## Optional operator-provisioned CTC line lexicon
+
+Pass `--lexicon lexicon.json` to the line, page, or PDF adapter. The JSON
+file is a bounded array of distinct NFC full-line words or phrases (up to
+64 entries of 128 Unicode code points; at most 16 KiB). This is a
+domain-specific, operator-approved vocabulary, not a dictionary generated
+from the evaluated documents. Candidates must tokenize unambiguously
+using the verified primary model alphabet. Nonmatching entries do not
+force output. Beam search keeps at most 16 prefixes and tracks the
+separate blank and nonblank CTC alignment masses, including repeated
+tokens. Complete candidates within two token edits of greedy are rescored
+using the exact CTC forward algorithm, and replace greedy only if the
+actual sequence probability is at least 1.25 times larger. This ratio and
+the existing greedy mean-token confidence floor are heuristic safeguards,
+not calibrated confidence or proof of correctness.
+
+Ordinary decoding remains unchanged without the option. Each result
+reports `lexicon_status`; visual-order Arabic/Urdu recognition and the
+Tesseract fallback do not apply the lexicon. No lexicon data is echoed.
+Use only trusted vocabularies: a biased or incorrect lexicon can still
+produce wrong text. Tests compare exact sequence mass with exhaustive
+CTC alignments, exercise replacement and nonreplacement on controlled
+probabilities, reject malformed files and run an opt-in real model
+recognition case. This does not establish improved CER on representative
+rare-ligature documents, automatic script routing or production SLA.

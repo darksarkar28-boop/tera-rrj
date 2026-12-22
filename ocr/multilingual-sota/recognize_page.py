@@ -160,7 +160,7 @@ def bounded_call(command, image, seconds):
     return json.loads(stdout)
 
 
-def page(image, models, tessdata, languages, timeout=PAGE_TIMEOUT):
+def page(image, models, tessdata, languages, timeout=PAGE_TIMEOUT, lexicon=None):
     from PIL import Image
 
     if (not 1 <= len(languages) <= MAX_LANGUAGES or len(set(languages))!=len(languages)
@@ -183,9 +183,11 @@ def page(image, models, tessdata, languages, timeout=PAGE_TIMEOUT):
         cmd=[sys.executable,str(ROOT/"recognize_line.py"),"--onnx-models",str(models),"--models",str(tessdata)]
         for language in languages:
             cmd.extend(["--language",language])
+        if lexicon is not None:
+            cmd.extend(["--lexicon",str(lexicon)])
         item=bounded_call(cmd,data,min(55,deadline-time.monotonic()))
         lines.append({"bbox_xyxy":box,"text":item["text"],"engine":item["engine"],
-                      "fallback_reason":item["fallback_reason"]})
+                      "fallback_reason":item["fallback_reason"],"lexicon_status":item["lexicon_status"]})
     result["lines"]=lines
     result["text"]="\n".join(item["text"] for item in lines)
     return result
@@ -196,6 +198,7 @@ def main():
     parser.add_argument("--onnx-models",type=Path,required=True)
     parser.add_argument("--models",type=Path)
     parser.add_argument("--language",choices=sorted(LANGUAGES),action="append")
+    parser.add_argument("--lexicon",type=Path)
     parser.add_argument("--detect-worker",action="store_true",help=argparse.SUPPRESS)
     args=parser.parse_args()
     try:
@@ -205,7 +208,7 @@ def main():
         else:
             if not args.models or not args.language:
                 parser.error("models and language are required")
-            result=page(image,args.onnx_models,args.models,args.language)
+            result=page(image,args.onnx_models,args.models,args.language,lexicon=args.lexicon)
         print(json.dumps(result,ensure_ascii=False))
         return 0
     except Exception:
