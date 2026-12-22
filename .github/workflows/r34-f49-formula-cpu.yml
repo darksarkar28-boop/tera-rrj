@@ -35,6 +35,9 @@ jobs:
           echo '2c8fc31a94d461a7325fe06e8cbaa5db6c5658c490f74d3d6116defe8c859d6f  inference.json' | sha256sum -c -
           echo 'b6392296d16e2a9f414c0a751d7ccbd1bd9d8272b68aab72df1d3875f35a7489  inference.pdiparams' | sha256sum -c -
           echo '08b21c2d255041008266b8fb947758e9731eafff191568af21da5a4b9c9dd5a0  inference.yml' | sha256sum -c -
+      - name: Verify native CPU runtime imports
+        run: |
+          PYTHONPATH="$RUNNER_TEMP/f49-deps" python -c 'import paddle; print(paddle.__version__)'
       - name: Verify actual CPU formula inference and independent math checks
         run: |
           PYTHONPATH="$RUNNER_TEMP/f49-deps" F49_MODELS="$RUNNER_TEMP/f49-model" python ocr/stem-latex/tests/test_formula.py -v

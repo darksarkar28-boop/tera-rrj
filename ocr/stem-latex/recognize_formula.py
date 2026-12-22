@@ -92,11 +92,14 @@ def decode_ids(raw,tokenizer):
 
 def recognize(raw,models):
     # All imports and native model execution occur inside the bounded worker.
-    import paddle
-    from paddle.inference import Config,create_predictor
-    import yaml
-    from tokenizers import Tokenizer
-    from symbolic import analyze
+    try:
+        import paddle
+        from paddle.inference import Config,create_predictor
+        import yaml
+        from tokenizers import Tokenizer
+        from symbolic import analyze
+    except (ImportError, OSError) as exc:
+        raise RuntimeError("runtime_import") from exc
     x=preprocess(raw)
     with ExitStack() as resources:
         directory=Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="f49-verified-")))
@@ -159,6 +162,7 @@ def main():
                                    timeout=90,check=True,
                                    env={"HOME":directory,"TMPDIR":directory,"PATH":"/usr/bin:/bin",
                                         "LANG":"C.UTF-8","OMP_NUM_THREADS":"1","OPENBLAS_NUM_THREADS":"1",
+                                        "LD_LIBRARY_PATH":str(Path(sys.base_prefix)/"lib"),
                                         "TOKENIZERS_PARALLELISM":"false","HF_HUB_OFFLINE":"1",
                                         "PYTHONPATH":os.environ.get("PYTHONPATH","")})
                     output.seek(0)
@@ -168,6 +172,15 @@ def main():
                 value=json.loads(data)
         print(json.dumps(value,ensure_ascii=False,allow_nan=False))
         return 0
+    except subprocess.CalledProcessError as exc:
+        # Only a process exit code, never native logs or the document.
+        print(f"Local formula worker failed (exit {exc.returncode}).",file=sys.stderr)
+        return 2
+    except RuntimeError:
+        if args.worker:
+            return 3
+        print("Local formula runtime unavailable.",file=sys.stderr)
+        return 2
     except Exception:
         print("Local formula recognition failed validation or execution.",file=sys.stderr)
         return 2
