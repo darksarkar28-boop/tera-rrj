@@ -5,6 +5,7 @@
 //! independently measure retrieval quality.
 
 pub mod ast;
+pub mod retrieval_eval;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};

@@ -46,3 +46,55 @@ The legacy configuration service now reports `metadata_only` (or
 than claiming gRPC delivery or measured recall from caller assertions.
 Its legacy `chunk_manifest_blake3` field identifies configuration only;
 the AST adapter exposes the actual content-bound manifest.
+
+## Real-document retrieval smoke comparison
+
+`fixtures/cbo_table3_4.json` contains a small annotated AST derived from
+the Congressional Budget Office, [The Budget and Economic Outlook:
+2026 to 2036 (February 2026)](https://www.cbo.gov/system/files/2026-02/61882-Outlook-2026.pdf),
+Table 3-4 on printed pages 76–77 (PDF pages 84–85), with neighboring
+PDF pages 83 and 86 as distractor text. The report SHA-256 is
+`d5fe81bed08ec4f764ce416d31cc95e128297c72b2e5f16c899d2ae01eeb6b2c`.
+CBO is the source of the public-domain table and text; see its
+[copyright policy](https://www.cbo.gov/about/privacy#copyright).
+The original PDF and any third-party images are not vendored. Table
+rows are annotated from the published layout, with group labels and
+year/total columns assigned explicitly; this does not test automatic
+PDF-to-AST extraction. Reproduce with system Poppler:
+
+```sh
+python3 ocr/rag-chunker/fixtures/generate_cbo.py /path/to/61882-Outlook-2026.pdf \
+  > /tmp/cbo_table3_4.json
+cargo run --locked --manifest-path ocr/rag-chunker/Cargo.toml --bin benchmark-retrieval \
+  < ocr/rag-chunker/fixtures/cbo_table3_4.json
+```
+
+Both arms use the same document AST, explicit labeled query cells,
+cl100k_base encoding, 500-token budget, BM25 scoring (k1=1.2, b=0.75),
+case-insensitive Unicode alphanumeric terms, and top five positive
+results. The comparator flattens the same AST and cuts nonoverlapping
+500-token spans, retreating only at invalid UTF-8 boundaries. A
+fixture-only tenant/exact-tag inclusion filter applies before scoring
+and IDF calculation; it does not implement R22 auth. Both arms derive
+evidence from source intervals and row indices rather than comparing
+chunk IDs or using an answer string as the retrieval criterion.
+Query labels are validated against their actual source cells. Report
+corpus and query hashes separately; report absolute points and
+relative percentage lift (undefined when baseline recall is zero).
+
+Observed on this **one-document, 12-query smoke fixture**:
+- Whole-row Recall@5: 10/12 (83.33%) naive vs 12/12 (100%) structured,
+  +16.67 percentage points / +20% relative. **This does not reach
+  the roadmap's +24% recall lift.**
+- Header-and-whole-row in the same retrieved chunk: 3/12 (25%) naive
+  vs 12/12 (100%) structured; a secondary diagnostic of retained
+  column context, not the roadmap metric.
+- Seven naive chunks vs twelve structured chunks, no overlap.
+  Candidate total-decade evidence rank worsens from 2 to 5 despite
+  retaining the header; ranking is not universally improved.
+
+This smoke comparison does not measure answer correctness, semantic
+embedding retrieval, actual R24 index delivery or representative
+production retrieval. The labeled queries are local evaluation examples,
+not a held-out benchmark; expand to diverse independently labeled
+documents with a frozen retrieval pipeline before making an SLA claim.
