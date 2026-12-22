@@ -53,9 +53,9 @@ class PdfTableTests(unittest.TestCase):
             input=source, capture_output=True, timeout=12,
         )
 
-    def render(self, source, join=True):
+    def render(self, source, join=True, args=ARGS):
         self.assertTrue(BIN, "Set RRJ_REBUILD_TABLE to the built rebuild-table binary")
-        adapter = self.adapter(source, join=join)
+        adapter = self.adapter(source, args, join=join)
         self.assertEqual(adapter.returncode, 0, adapter.stderr)
         rendered = subprocess.run([BIN], input=adapter.stdout, capture_output=True,
                                   check=True, timeout=10)
@@ -80,6 +80,30 @@ class PdfTableTests(unittest.TestCase):
         ):
             with self.subTest(length=len(source)):
                 result = self.adapter(source)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+
+
+    def test_infers_borderless_columns_at_different_positions_on_each_page(self):
+        header_a = [(25, 50, "Cost Center"), (160, 50, "Total")]
+        header_b = [(25, 50, "Cost Center"), (135, 50, "Total")]
+        pdf = fixture([
+            header_a + [(25, 85, "North Unit"), (160, 85, "12")],
+            header_b + [(25, 85, "South"), (135, 85, "8")],
+        ])
+        args = ["--infer-columns", "20", "240", "--top", "30", "--bottom", "105",
+                "--header", "Cost Center", "--header", "Total", "--format", "csv"]
+        table, = self.render(pdf, args=args)
+        self.assertEqual(table["content"], '"Cost Center","Total"\r\n"North Unit","12"\r\n"South","8"\r\n')
+
+    def test_inference_refuses_ambiguous_or_missing_gutters_without_partial_output(self):
+        args = ["--infer-columns", "20", "240", *ARGS[4:]]
+        for entries in (
+            HEADER + [(25, 85, "North"), (105, 85, "Bridge"), (160, 85, "12")],
+            HEADER + [(45, 85, "WWWWWWWWWWWW"), (200, 85, "12")],
+        ):
+            with self.subTest(entries=entries):
+                result = self.adapter(fixture([FIRST, entries]), args)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, b"")
 
