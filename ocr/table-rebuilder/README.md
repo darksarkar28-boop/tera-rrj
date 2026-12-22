@@ -23,6 +23,27 @@ positions blank. CSV prefixes spreadsheet-like formulas with a literal quote.
 The CLI caps input at 512 KiB and enforces page, column, slot, and text budgets.
 It opens no files, sends no requests, and stores no records; its caller owns
 the input and output lifecycle. This is not the legacy WAL service or a hosted
-OCR route. Extracting page fragments from actual PDFs, inferring borderless
+OCR route. Automatically discovering page fragments, inferring borderless
 columns or detecting split cells without upstream markers, authenticating the route, and measuring TEDS
 against labeled documents are separate acceptance work.
+
+## Born-digital PDF input on Linux
+
+With Poppler and util-linux installed, specify table boundaries in PDF points
+from the left and top of each unrotated page, and the exact visible header:
+
+```bash
+set -o pipefail
+python3 ocr/table-rebuilder/pdf_table_fragments.py \
+  --columns 20 120 240 --top 30 --bottom 105 \
+  --header Account --header Total --format csv --join-pages < input.pdf |
+  cargo run --quiet --locked --manifest-path ocr/table-rebuilder/Cargo.toml --bin rebuild-table
+```
+
+Use `--join-pages` only when the selected regions are known to be one continued
+table. Otherwise matching headers can still be independent. The adapter requires
+a repeated header and rows on every page. It refuses words straddling the
+configured boundaries and does not run OCR, auto-detect columns or infer split
+rows or merged cells. Poppler has input, output, memory, CPU and wall-time limits;
+PDF bytes and intermediate XML are not written to named files. These limits are
+not a sandbox for a hosted endpoint.
