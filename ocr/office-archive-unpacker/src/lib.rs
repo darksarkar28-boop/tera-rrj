@@ -1,8 +1,7 @@
 //! Feature `R34-F60`: Native Office, Email, HTML & Archive Unpacker (`ocr/office-archive-unpacker`).
 //!
-//! Converts native `.docx`, `.pptx`, `.xlsx`, `.eml`, `.msg`, `.html`, `.zip`, `.tar` files into
-//! unified Markdown with R38 embedded-image alt-text hooks, strict zip-bomb compression ratio &
-//! archive nesting depth sandboxing, VBA macro stripping, and `<150ms` native DOCX SLA tracking.
+//! Caller-supplied text metadata only. The separate native_unpack.py entry
+//! point parses actual bytes with measured caps; this service cannot attest that work.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -118,6 +117,10 @@ fn sanitize_filename(name: &str) -> Result<(), KernelError> {
     if trimmed.is_empty()
         || trimmed.contains("..")
         || trimmed.starts_with('/')
+        || trimmed.contains(':')
+        || trimmed.contains('/')
+        || trimmed.len() > 512
+        || trimmed.chars().any(char::is_control)
         || trimmed.contains('\\')
     {
         return Err(KernelError::Validation(
@@ -127,8 +130,29 @@ fn sanitize_filename(name: &str) -> Result<(), KernelError> {
     Ok(())
 }
 
+fn validate_sections(sections: &[String], assets: &[EmbeddedAsset]) -> Result<(), KernelError> {
+    if sections.len() > 512
+        || assets.len() > 512
+        || sections.iter().map(String::len).sum::<usize>() > 2 * 1024 * 1024
+    {
+        return Err(KernelError::Validation(
+            "section or asset limits exceeded".into(),
+        ));
+    }
+    for a in assets {
+        sanitize_filename(&a.asset_name)?;
+        if a.alt_text.as_ref().is_some_and(|t| t.len() > 1024) || a.mime_type.len() > 128 {
+            return Err(KernelError::Validation(
+                "asset metadata limit exceeded".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_request(req: &OfficeArchiveUnpackRequest) -> Result<f64, KernelError> {
     sanitize_filename(&req.filename)?;
+    validate_sections(&req.raw_sections, &req.embedded_assets)?;
     let fmt = req.source_format.to_ascii_lowercase();
     if !ALLOWED_FORMATS.contains(&fmt.as_str()) {
         return Err(KernelError::Validation(format!(
@@ -165,35 +189,86 @@ pub fn validate_request(req: &OfficeArchiveUnpackRequest) -> Result<f64, KernelE
     Ok((ratio * 100.0).round() / 100.0)
 }
 
+fn literal_block(text: &str) -> String {
+    text.replace('\r', "\n")
+        .split('\n')
+        .map(|line| {
+            let clean: String = line
+                .chars()
+                .map(|c| {
+                    if c.is_control() && c != '\t' {
+                        '\u{fffd}'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            format!("    {clean}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn build_unified_markdown(
     filename: &str,
     sections: &[String],
     assets: &[EmbeddedAsset],
 ) -> (String, usize) {
-    let mut md = format!("# {filename}\n\n");
+    let mut md = format!("# Metadata document\n\n{}\n\n", literal_block(filename));
     for (idx, sec) in sections.iter().enumerate() {
-        let cleaned = sec.replace("<script", "&lt;script").trim().to_string();
-        if !cleaned.is_empty() {
-            md.push_str(&format!("## Section {}\n{}\n\n", idx + 1, cleaned));
+        if !sec.trim().is_empty() {
+            md.push_str(&format!(
+                "## Section {}\n\n{}\n\n",
+                idx + 1,
+                literal_block(sec)
+            ));
         }
     }
-    let mut alt_count = 0usize;
+    let mut alt_count = 0;
     for asset in assets {
         let alt = asset
             .alt_text
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("R38 auto-generated alt description");
-        alt_count += 1;
-        md.push_str(&format!("![{alt}](embedded://{})\n", asset.asset_name));
+            .filter(|s| !s.is_empty());
+        if alt.is_some() {
+            alt_count += 1;
+        }
+        let line = format!(
+            "Asset (not exported): {} ; supplied alt: {}",
+            asset.asset_name,
+            alt.unwrap_or("not provided")
+        );
+        md.push_str(&format!("{}\n\n", literal_block(&line)));
     }
     (md.trim_end().to_string(), alt_count)
 }
 
+fn project_metadata(out: &mut OfficeArchiveUnpackResponse, status: &str) {
+    // Historical Markdown may contain active markup; do not expose it as safe Markdown.
+    if !status.starts_with("metadata_") {
+        out.unified_markdown = if out.unified_markdown.len() > 2 * 1024 * 1024 {
+            "Historical content exceeds safe projection limit".into()
+        } else {
+            literal_block(&out.unified_markdown)
+        };
+        out.markdown_blake3 = blake3_hex(out.unified_markdown.as_bytes());
+        out.embedded_alt_text_count = 0;
+    }
+    out.macros_stripped = false;
+    out.zip_bomb_safe = false;
+    out.parse_duration_ms = 0;
+    out.docx_sla_met = false;
+    out.status = if out.degraded_mode {
+        "metadata_degraded"
+    } else {
+        "metadata_only"
+    }
+    .into();
+}
+
 pub struct OfficeArchiveUnpackerService {
     repo: Arc<WalEntityRepository>,
-    ledger: Arc<WalUsageLedger>,
     resilience: Arc<TenantResilienceController>,
     otel: Arc<OtelRingBuffer>,
 }
@@ -201,13 +276,12 @@ pub struct OfficeArchiveUnpackerService {
 impl OfficeArchiveUnpackerService {
     pub fn new(
         repo: Arc<WalEntityRepository>,
-        ledger: Arc<WalUsageLedger>,
+        _ledger: Arc<WalUsageLedger>,
         resilience: Arc<TenantResilienceController>,
         otel: Arc<OtelRingBuffer>,
     ) -> Self {
         Self {
             repo,
-            ledger,
             resilience,
             otel,
         }
@@ -228,40 +302,43 @@ impl OfficeArchiveUnpackerService {
             compile_bounded_dag(dag)?.execution_order
         } else {
             vec![
-                "sandbox_zip_bomb_macro_guard".into(),
-                "native_ooxml_eml_html_unpack".into(),
-                "r38_alt_text_unified_markdown".into(),
+                "caller_metadata_only".into(),
+                "literal_markdown_no_asset_export".into(),
             ]
         };
 
         let request_digest = blake3_hex(&serde_json::to_vec(&req).unwrap_or_default());
-        let id = req
+        let key = req
             .id
-            .clone()
+            .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                format!(
-                    "f60-{}",
-                    &blake3_hex(format!("{tenant_id}:{request_digest}").as_bytes())[..12]
-                )
-            });
+            .unwrap_or(&request_digest);
+        let id = format!(
+            "f60-{}",
+            blake3_hex(&serde_json::to_vec(&(tenant_id, key, idempotency_key))?)
+        );
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
         let status = if degraded {
-            "degraded_plain_text_fallback".to_string()
+            "metadata_degraded".to_string()
         } else {
-            "unpacked_markdown".to_string()
+            "metadata_only".to_string()
         };
 
         let (unified_markdown, embedded_alt_text_count) =
             build_unified_markdown(&req.filename, &req.raw_sections, &req.embedded_assets);
+        if unified_markdown.len() > 2 * 1024 * 1024 {
+            return Err(KernelError::Validation(
+                "rendered Markdown exceeds output limit".into(),
+            ));
+        }
         let markdown_blake3 = blake3_hex(unified_markdown.as_bytes());
         let fmt_lower = req.source_format.to_ascii_lowercase();
-        let docx_sla_met = req.parse_duration_ms < NATIVE_DOCX_SLA_MS;
+        let docx_sla_met = false;
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, &id, idempotency_key);
-        chain.push("SANDBOX_VERIFIED", &status, &fmt_lower);
+        chain.push("METADATA_VALIDATED", &status, &fmt_lower);
         chain.push(&status, "MARKDOWN_EMITTED", &markdown_blake3[..16]);
 
         let latency_ms = start.elapsed().as_millis() as u64;
@@ -278,12 +355,12 @@ impl OfficeArchiveUnpackerService {
             compression_ratio,
             archive_nesting_depth: req.archive_nesting_depth,
             macros_detected: req.contains_macros,
-            macros_stripped: req.contains_macros && req.strip_macros,
-            zip_bomb_safe: true,
+            macros_stripped: false,
+            zip_bomb_safe: false,
             unified_markdown,
             markdown_blake3,
             embedded_alt_text_count,
-            parse_duration_ms: req.parse_duration_ms,
+            parse_duration_ms: 0,
             docx_sla_met,
             degraded_mode: degraded,
             execution_plan,
@@ -308,16 +385,11 @@ impl OfficeArchiveUnpackerService {
             updated_at_ms: ts,
         })?;
 
-        if !replayed {
-            self.ledger
-                .record_usage(tenant_id, FEATURE_ID, &record.id, 1)?;
-        }
-
         self.otel.push(OtelEvent {
             feature_id: FEATURE_ID.to_string(),
             tenant_id: tenant_id.to_string(),
             correlation_id: req.correlation_id.unwrap_or_else(|| record.id.clone()),
-            action: "unpack".to_string(),
+            action: "metadata_markdown".to_string(),
             latency_ms,
             degraded,
             timestamp_ms: ts,
@@ -325,7 +397,7 @@ impl OfficeArchiveUnpackerService {
 
         let mut out: OfficeArchiveUnpackResponse = serde_json::from_str(&record.payload_json)?;
         out.version = record.version;
-        out.status = record.status;
+        project_metadata(&mut out, &record.status);
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
         Ok((out, replayed))
@@ -342,7 +414,7 @@ impl OfficeArchiveUnpackerService {
             .ok_or_else(|| KernelError::NotFound(format!("unpack record {id} not found")))?;
         let mut out: OfficeArchiveUnpackResponse = serde_json::from_str(&record.payload_json)?;
         out.version = record.version;
-        out.status = record.status;
+        project_metadata(&mut out, &record.status);
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
         Ok(out)
@@ -357,7 +429,7 @@ impl OfficeArchiveUnpackerService {
                 let mut out: OfficeArchiveUnpackResponse =
                     serde_json::from_str(&rec.payload_json).ok()?;
                 out.version = rec.version;
-                out.status = rec.status;
+                project_metadata(&mut out, &rec.status);
                 out.audit_checksum = rec.audit_checksum;
                 out.updated_at_ms = rec.updated_at_ms;
                 Some(out)
@@ -377,22 +449,27 @@ impl OfficeArchiveUnpackerService {
 
         let mut current = self.get(tenant_id, id)?;
         if let Some(secs) = req.raw_sections {
+            validate_sections(&secs, &[])?;
+            current.embedded_alt_text_count = 0;
             let (md, _) = build_unified_markdown(&current.filename, &secs, &[]);
+            if md.len() > 2 * 1024 * 1024 {
+                return Err(KernelError::Validation(
+                    "rendered Markdown exceeds output limit".into(),
+                ));
+            }
             current.markdown_blake3 = blake3_hex(md.as_bytes());
             current.unified_markdown = md;
         }
-        if let Some(dur) = req.parse_duration_ms {
-            current.parse_duration_ms = dur;
-            current.docx_sla_met = dur < NATIVE_DOCX_SLA_MS;
-        }
+        current.parse_duration_ms = 0;
+        current.docx_sla_met = false;
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
         current.degraded_mode = degraded;
         current.status = if degraded {
-            "degraded_plain_text_fallback".to_string()
+            "metadata_degraded".to_string()
         } else {
-            "unpacked_markdown".to_string()
+            "metadata_only".to_string()
         };
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, id, &current.audit_checksum);
@@ -431,7 +508,7 @@ impl OfficeArchiveUnpackerService {
             &resp.id,
             &resp.audit_checksum,
             resp.degraded_mode,
-            serde_json::to_value(resp).unwrap_or_default(),
+            serde_json::json!({"metadata_only":true,"format":resp.source_format,"asset_exported":false}),
         )
     }
 }
@@ -488,21 +565,21 @@ mod tests {
     }
 
     #[test]
-    fn unpacks_docx_to_unified_markdown_under_150ms_and_strips_macros() {
+    fn caller_metadata_does_not_certify_native_unpacking() {
         let (_dir, svc, ledger, _) = make_service();
         let (resp, replayed) = svc.create("t1", "idem-1", valid_req()).unwrap();
         assert!(!replayed);
-        assert!(resp.docx_sla_met);
-        assert!(resp.macros_stripped);
-        assert!(resp.zip_bomb_safe);
+        assert!(!resp.docx_sla_met);
+        assert!(!resp.macros_stripped);
+        assert!(!resp.zip_bomb_safe);
         assert_eq!(resp.embedded_alt_text_count, 1);
-        assert!(resp.unified_markdown.contains("# q4-board-deck.docx"));
+        assert!(resp.unified_markdown.contains("    q4-board-deck.docx"));
         assert!(
             resp.unified_markdown
                 .contains("Bar chart showing 42% ARR growth")
         );
         assert_eq!(resp.markdown_blake3.len(), 64);
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
     }
 
     #[test]
@@ -548,7 +625,7 @@ mod tests {
         assert!(!r1);
         assert!(r2);
         assert_eq!(a.id, b.id);
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
 
         let mut mod_req = valid_req();
         mod_req.parse_duration_ms = 99;
@@ -581,6 +658,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(upd.version, 2);
+        assert_eq!(upd.embedded_alt_text_count, 0);
 
         let stale = svc.update(
             "t1",
@@ -600,7 +678,28 @@ mod tests {
         resilience.set_tenant_degraded("t1", true);
         let (resp, _) = svc.create("t1", "i-deg", valid_req()).unwrap();
         assert!(resp.degraded_mode);
-        assert_eq!(resp.status, "degraded_plain_text_fallback");
+        assert_eq!(resp.status, "metadata_degraded");
+    }
+
+    #[test]
+    fn untrusted_markdown_is_literal_and_empty_alt_not_fabricated() {
+        let (md, n) = build_unified_markdown(
+            "x.docx",
+            &["<script>\n![inject](https://example.invalid)\n```".into()],
+            &[EmbeddedAsset {
+                asset_name: "x.png".into(),
+                mime_type: "image/png".into(),
+                alt_text: None,
+            }],
+        );
+        assert_eq!(n, 0);
+        assert!(md.contains("    <script>"));
+        assert!(md.contains("    ![inject]"));
+        assert!(!md.contains("embedded://"));
+        assert!(!md.contains("R38 auto-generated"));
+        let mut req = valid_req();
+        req.embedded_assets[0].asset_name = "../secret.png".into();
+        assert!(validate_request(&req).is_err());
     }
 
     #[test]
@@ -648,6 +747,6 @@ mod tests {
             svc.get("t1", &created.id),
             Err(KernelError::NotFound(_))
         ));
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
     }
 }

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/darksarkar28-boop/tera-rrj"
-description = "Feature R34-F60: Native Office, Email, HTML & Archive Unpacker (OOXML/MSG/EML/HTML/ZIP to unified Markdown with zip-bomb/macro sandboxing and <150ms native DOCX SLA)"
+description = "Feature R34-F60: Native Office, Email, HTML & Archive Unpacker (metadata-only Rust service and separate bounded native unpacker)"
 
 [dependencies]
 blake3 = "1"
