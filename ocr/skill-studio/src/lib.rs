@@ -1,8 +1,7 @@
 //! Feature `R34-F64`: Fine-Tuning & Custom Extraction Skill Studio (`ocr/skill-studio`).
 //!
-//! Manages tenant-private extraction skill adapters (`lora`, `qlora`, `grpo`) with strict
-//! anti-overfitting held-out evaluation gating (`20.0%..=50.0%`), minimum verified sample
-//! enforcement, F1 lift computation, and SLA target tracking.
+//! Legacy metadata planner. Actual bounded local LoRA training and signed promotion live in trainer/.
+//! Caller-supplied metrics are not evidence of training, authorization, or promotion.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -91,6 +90,8 @@ pub struct SkillStudioResponse {
     pub candidate_f1: f64,
     pub f1_gain_pct: f64,
     pub promotion_gate_passed: bool,
+    #[serde(default)]
+    pub metrics_measured: bool,
     pub sla_target_met: bool,
     pub adapter_digest_sha256: String,
     pub degraded_mode: bool,
@@ -141,21 +142,21 @@ fn validate_eval_pct(pct: f64) -> Result<(), KernelError> {
 }
 
 fn validate_sample_count(count: u32) -> Result<(), KernelError> {
-    if count < MIN_VERIFIED_SAMPLES {
+    if !(MIN_VERIFIED_SAMPLES..=10000).contains(&count) {
         return Err(KernelError::Validation(format!(
-            "verified_sample_count must be >= {MIN_VERIFIED_SAMPLES}"
+            "verified_sample_count must be between {MIN_VERIFIED_SAMPLES} and 10000"
         )));
     }
     Ok(())
 }
 
 pub fn validate_request(req: &SkillStudioRequest) -> Result<String, KernelError> {
-    if req.skill_name.trim().is_empty() {
+    if req.skill_name.trim().is_empty() || req.skill_name.len() > 128 {
         return Err(KernelError::Validation(
             "skill_name must be non-empty".into(),
         ));
     }
-    if req.base_model.trim().is_empty() {
+    if req.base_model.trim().is_empty() || req.base_model.len() > 128 {
         return Err(KernelError::Validation(
             "base_model must be non-empty".into(),
         ));
@@ -172,38 +173,23 @@ pub fn validate_request(req: &SkillStudioRequest) -> Result<String, KernelError>
     validate_trainer_method(&req.trainer_method)
 }
 
-fn compute_metrics(
-    baseline_f1: f64,
-    candidate_f1: f64,
-    held_out_eval_pct: f64,
-    verified_sample_count: u32,
-) -> (f64, bool, bool) {
-    let f1_gain_pct = ((candidate_f1 - baseline_f1) * 100.0 * 100.0).round() / 100.0;
-    let promotion_gate_passed =
-        candidate_f1 >= baseline_f1 && held_out_eval_pct >= MIN_HELD_OUT_EVAL_PCT;
-    let sla_target_met =
-        f1_gain_pct >= SLA_MIN_F1_GAIN_PCT && verified_sample_count >= SLA_TARGET_SAMPLES;
-    (f1_gain_pct, promotion_gate_passed, sla_target_met)
+fn metadata_gain(baseline_f1: f64, candidate_f1: f64) -> f64 {
+    ((candidate_f1 - baseline_f1) * 100.0 * 100.0).round() / 100.0
 }
 
-fn compute_adapter_digest(
-    tenant_id: &str,
-    skill_name: &str,
-    base_model: &str,
-    trainer_method: &str,
-    verified_sample_count: u32,
-    baseline_f1: f64,
-    candidate_f1: f64,
-) -> String {
-    let material = format!(
-        "{tenant_id}:{skill_name}:{base_model}:{trainer_method}:{verified_sample_count}:{baseline_f1:.6}:{candidate_f1:.6}"
-    );
-    blake3_hex(material.as_bytes())
+fn redact_unverified(resp: &mut SkillStudioResponse) {
+    resp.status = "metadata_only_not_trained".into();
+    resp.metrics_measured = false;
+    resp.tenant_private = false;
+    resp.promotion_gate_passed = false;
+    resp.sla_target_met = false;
+    resp.adapter_digest_sha256.clear();
+    resp.execution_plan = vec!["metadata_only_not_trained".into()];
 }
 
 pub struct SkillStudioService {
     repo: Arc<WalEntityRepository>,
-    ledger: Arc<WalUsageLedger>,
+    _ledger: Arc<WalUsageLedger>,
     resilience: Arc<TenantResilienceController>,
     otel: Arc<OtelRingBuffer>,
 }
@@ -211,13 +197,13 @@ pub struct SkillStudioService {
 impl SkillStudioService {
     pub fn new(
         repo: Arc<WalEntityRepository>,
-        ledger: Arc<WalUsageLedger>,
+        _ledger: Arc<WalUsageLedger>,
         resilience: Arc<TenantResilienceController>,
         otel: Arc<OtelRingBuffer>,
     ) -> Self {
         Self {
             repo,
-            ledger,
+            _ledger,
             resilience,
             otel,
         }
@@ -234,57 +220,21 @@ impl SkillStudioService {
         self.resilience.check_rate_limit(tenant_id, ts)?;
         let trainer_method = validate_request(&req)?;
 
-        let execution_plan = if let Some(dag) = &req.dag {
-            compile_bounded_dag(dag)?.execution_order
-        } else {
-            vec![
-                "tenant_private_isolation_guard".into(),
-                "held_out_eval_gate_check".into(),
-                "adapter_fine_tune_and_f1_eval".into(),
-            ]
-        };
-
-        let request_digest = blake3_hex(&serde_json::to_vec(&req).unwrap_or_default());
-        let id = req
-            .id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                format!(
-                    "f64-{}",
-                    &blake3_hex(format!("{tenant_id}:{request_digest}").as_bytes())[..12]
-                )
-            });
-
-        let (f1_gain_pct, promotion_gate_passed, sla_target_met) = compute_metrics(
-            req.baseline_f1,
-            req.candidate_f1,
-            req.held_out_eval_pct,
-            req.verified_sample_count,
+        if let Some(dag) = &req.dag {
+            compile_bounded_dag(dag)?;
+        }
+        let execution_plan = vec!["metadata_only_not_trained".into()];
+        let request_digest = blake3_hex(&serde_json::to_vec(&(tenant_id, idempotency_key, &req))?);
+        let id = format!(
+            "f64-{}",
+            blake3_hex(&serde_json::to_vec(&(tenant_id, idempotency_key))?)
         );
-        let adapter_digest_sha256 = compute_adapter_digest(
-            tenant_id,
-            req.skill_name.trim(),
-            req.base_model.trim(),
-            &trainer_method,
-            req.verified_sample_count,
-            req.baseline_f1,
-            req.candidate_f1,
-        );
-
+        let f1_gain_pct = metadata_gain(req.baseline_f1, req.candidate_f1);
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
-        let status = if degraded {
-            "degraded_baseline_fallback".to_string()
-        } else if promotion_gate_passed {
-            "promoted_adapter".to_string()
-        } else {
-            "gate_rejected_candidate".to_string()
-        };
-
+        let status = "metadata_only_not_trained".to_string();
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, &id, idempotency_key);
-        chain.push("EVAL_GATE_VERIFIED", &status, &trainer_method);
-        chain.push(&status, "ADAPTER_DIGESTED", &adapter_digest_sha256[..16]);
+        chain.push("METADATA_ONLY", &status, &trainer_method);
 
         let latency_ms = start.elapsed().as_millis() as u64;
         let response = SkillStudioResponse {
@@ -296,15 +246,16 @@ impl SkillStudioService {
             skill_name: req.skill_name.trim().to_string(),
             base_model: req.base_model.trim().to_string(),
             trainer_method,
-            tenant_private: req.tenant_private,
+            tenant_private: false,
             verified_sample_count: req.verified_sample_count,
             held_out_eval_pct: req.held_out_eval_pct,
             baseline_f1: req.baseline_f1,
             candidate_f1: req.candidate_f1,
             f1_gain_pct,
-            promotion_gate_passed,
-            sla_target_met,
-            adapter_digest_sha256,
+            promotion_gate_passed: false,
+            metrics_measured: false,
+            sla_target_met: false,
+            adapter_digest_sha256: String::new(),
             degraded_mode: degraded,
             execution_plan,
             latency_ms,
@@ -328,16 +279,11 @@ impl SkillStudioService {
             updated_at_ms: ts,
         })?;
 
-        if !replayed {
-            self.ledger
-                .record_usage(tenant_id, FEATURE_ID, &record.id, 1)?;
-        }
-
         self.otel.push(OtelEvent {
             feature_id: FEATURE_ID.to_string(),
             tenant_id: tenant_id.to_string(),
-            correlation_id: req.correlation_id.unwrap_or_else(|| record.id.clone()),
-            action: "train_adapter".to_string(),
+            correlation_id: record.id.clone(),
+            action: "plan_adapter_metadata".to_string(),
             latency_ms,
             degraded,
             timestamp_ms: ts,
@@ -345,7 +291,7 @@ impl SkillStudioService {
 
         let mut out: SkillStudioResponse = serde_json::from_str(&record.payload_json)?;
         out.version = record.version;
-        out.status = record.status;
+        redact_unverified(&mut out);
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
         Ok((out, replayed))
@@ -358,7 +304,7 @@ impl SkillStudioService {
             .ok_or_else(|| KernelError::NotFound(format!("skill adapter {id} not found")))?;
         let mut out: SkillStudioResponse = serde_json::from_str(&record.payload_json)?;
         out.version = record.version;
-        out.status = record.status;
+        redact_unverified(&mut out);
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
         Ok(out)
@@ -372,7 +318,7 @@ impl SkillStudioService {
             .filter_map(|rec| {
                 let mut out: SkillStudioResponse = serde_json::from_str(&rec.payload_json).ok()?;
                 out.version = rec.version;
-                out.status = rec.status;
+                redact_unverified(&mut out);
                 out.audit_checksum = rec.audit_checksum;
                 out.updated_at_ms = rec.updated_at_ms;
                 Some(out)
@@ -412,38 +358,13 @@ impl SkillStudioService {
             current.trainer_method = validate_trainer_method(&method)?;
         }
 
-        let (f1_gain_pct, promotion_gate_passed, sla_target_met) = compute_metrics(
-            current.baseline_f1,
-            current.candidate_f1,
-            current.held_out_eval_pct,
-            current.verified_sample_count,
-        );
-        current.f1_gain_pct = f1_gain_pct;
-        current.promotion_gate_passed = promotion_gate_passed;
-        current.sla_target_met = sla_target_met;
-        current.adapter_digest_sha256 = compute_adapter_digest(
-            tenant_id,
-            &current.skill_name,
-            &current.base_model,
-            &current.trainer_method,
-            current.verified_sample_count,
-            current.baseline_f1,
-            current.candidate_f1,
-        );
-
-        let degraded = self.resilience.is_tenant_degraded(tenant_id)
+        current.f1_gain_pct = metadata_gain(current.baseline_f1, current.candidate_f1);
+        current.degraded_mode = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
-        current.degraded_mode = degraded;
-        current.status = if degraded {
-            "degraded_baseline_fallback".to_string()
-        } else if current.promotion_gate_passed {
-            "promoted_adapter".to_string()
-        } else {
-            "gate_rejected_candidate".to_string()
-        };
+        redact_unverified(&mut current);
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, id, &current.audit_checksum);
-        chain.push("UPDATED", &current.status, "adapter_reevaluated");
+        chain.push("UPDATED", &current.status, "metadata_updated");
         current.audit_checksum = chain.head().to_string();
         current.latency_ms = start.elapsed().as_millis() as u64;
         current.updated_at_ms = ts;
@@ -478,7 +399,11 @@ impl SkillStudioService {
             &resp.id,
             &resp.audit_checksum,
             resp.degraded_mode,
-            serde_json::to_value(resp).unwrap_or_default(),
+            {
+                let mut copy = resp.clone();
+                redact_unverified(&mut copy);
+                serde_json::to_value(copy).unwrap_or_default()
+            },
         )
     }
 }
@@ -526,15 +451,16 @@ mod tests {
         let (resp, replayed) = svc.create("t1", "idem-1", valid_req()).unwrap();
         assert!(!replayed);
         assert_eq!(resp.feature_id, FEATURE_ID);
-        assert_eq!(resp.status, "promoted_adapter");
+        assert_eq!(resp.status, "metadata_only_not_trained");
         assert!((resp.f1_gain_pct - 16.0).abs() < 1e-6);
-        assert!(resp.promotion_gate_passed);
-        assert!(resp.sla_target_met);
-        assert!(resp.tenant_private);
+        assert!(!resp.promotion_gate_passed);
+        assert!(!resp.metrics_measured);
+        assert!(!resp.sla_target_met);
+        assert!(!resp.tenant_private);
         assert_eq!(resp.trainer_method, "qlora");
-        assert_eq!(resp.adapter_digest_sha256.len(), 64);
+        assert!(resp.adapter_digest_sha256.is_empty());
         assert!(resp.id.starts_with("f64-"));
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
 
         let fetched = svc.get("t1", &resp.id).unwrap();
         assert_eq!(fetched.id, resp.id);
@@ -551,7 +477,7 @@ mod tests {
         assert!((resp.f1_gain_pct - (-5.0)).abs() < 1e-6);
         assert!(!resp.promotion_gate_passed);
         assert!(!resp.sla_target_met);
-        assert_eq!(resp.status, "gate_rejected_candidate");
+        assert_eq!(resp.status, "metadata_only_not_trained");
     }
 
     #[test]
@@ -628,7 +554,7 @@ mod tests {
         assert!(!r1);
         assert!(r2);
         assert_eq!(a.id, b.id);
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
 
         let mut mod_req = valid_req();
         mod_req.candidate_f1 = 0.91;
@@ -661,7 +587,8 @@ mod tests {
         assert_eq!(updated.version, 2);
         assert_eq!(updated.trainer_method, "grpo");
         assert!((updated.f1_gain_pct - 20.0).abs() < 1e-6);
-        assert_ne!(updated.adapter_digest_sha256, created.adapter_digest_sha256);
+        assert!(updated.adapter_digest_sha256.is_empty());
+        assert!(!updated.promotion_gate_passed);
 
         let stale = svc.update(
             "t1",
@@ -730,7 +657,7 @@ mod tests {
         resilience.set_tenant_degraded("t1", true);
         let (resp, _) = svc.create("t1", "i-deg", valid_req()).unwrap();
         assert!(resp.degraded_mode);
-        assert_eq!(resp.status, "degraded_baseline_fallback");
+        assert_eq!(resp.status, "metadata_only_not_trained");
     }
 
     #[test]
@@ -762,6 +689,6 @@ mod tests {
             ),
             Err(KernelError::NotFound(_))
         ));
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
     }
 }
