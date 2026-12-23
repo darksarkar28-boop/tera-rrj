@@ -1,9 +1,7 @@
 //! Feature `R34-F65`: Reading-Order Graph Engine for Multi-Column Media (`ocr/reading-order-graph`).
 //!
-//! ONNX LayoutLMv3/XY-Cut++ directed reading-order DAG engine for multi-column newspapers,
-//! brochures, and academic papers. Handles sidebars and callouts as typed semantic blocks,
-//! enforces acyclic reading-order DAGs via Kahn topological validation, and tracks the
-//! `>98%` reading-order accuracy SLA.
+//! Legacy ordering of caller-provided metadata. Actual stateless PDF geometry/DAG inference
+//! lives in geometry/. Caller labels are not measured accuracy or verified layout.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -76,7 +74,7 @@ fn default_columns() -> u8 {
 }
 
 fn default_accuracy() -> f64 {
-    0.985
+    0.0
 }
 
 fn default_stateless() -> bool {
@@ -107,6 +105,8 @@ pub struct ReadingOrderGraphResponse {
     pub sidebar_callout_count: usize,
     pub reading_order_accuracy: f64,
     pub accuracy_sla_met: bool,
+    #[serde(default)]
+    pub accuracy_measured: bool,
     pub stateless_layout_graph: bool,
     pub graph_digest_blake3: String,
     pub degraded_mode: bool,
@@ -129,26 +129,22 @@ fn blake3_hex(bytes: &[u8]) -> String {
 }
 
 pub fn validate_blocks(blocks: &[LayoutBlockInput], column_count: u8) -> Result<(), KernelError> {
-    if blocks.is_empty() {
+    if blocks.is_empty() || blocks.len() > 256 {
         return Err(KernelError::Validation(
-            "blocks must contain at least one layout block".into(),
+            "blocks must contain 1 to 256 layout blocks".into(),
         ));
     }
     let mut seen_ids = BTreeSet::new();
     for b in blocks {
         let id = b.block_id.trim();
-        if id.is_empty() || !seen_ids.insert(id.to_string()) {
-            return Err(KernelError::Validation(format!(
-                "block_id must be non-empty and unique: {}",
-                b.block_id
-            )));
+        if id.is_empty() || id.len() > 128 || !seen_ids.insert(id.to_string()) {
+            return Err(KernelError::Validation(
+                "block_id must be bounded and unique".into(),
+            ));
         }
         let kind = b.semantic_kind.to_ascii_lowercase();
         if !ALLOWED_SEMANTIC_KINDS.contains(&kind.as_str()) {
-            return Err(KernelError::Validation(format!(
-                "unsupported semantic_kind: {}",
-                b.semantic_kind
-            )));
+            return Err(KernelError::Validation("unsupported semantic_kind".into()));
         }
         if b.column_index >= column_count {
             return Err(KernelError::Validation(format!(
@@ -163,9 +159,7 @@ pub fn validate_blocks(blocks: &[LayoutBlockInput], column_count: u8) -> Result<
             || x0 >= x1
             || y0 >= y1
         {
-            return Err(KernelError::Validation(format!(
-                "invalid normalized bbox for block {id}"
-            )));
+            return Err(KernelError::Validation("invalid normalized bbox".into()));
         }
     }
     Ok(())
@@ -173,7 +167,7 @@ pub fn validate_blocks(blocks: &[LayoutBlockInput], column_count: u8) -> Result<
 
 pub fn validate_request(req: &ReadingOrderGraphRequest) -> Result<(), KernelError> {
     let doc = req.document_id.trim();
-    if doc.is_empty() || doc.contains("..") || doc.starts_with('/') {
+    if doc.is_empty() || doc.len() > 256 || doc.contains("..") || doc.starts_with('/') {
         return Err(KernelError::Validation(
             "document_id must be a non-empty safe identifier".into(),
         ));
@@ -200,7 +194,7 @@ pub fn validate_request(req: &ReadingOrderGraphRequest) -> Result<(), KernelErro
     validate_blocks(&req.blocks, req.column_count)
 }
 
-/// Deterministic XY-Cut++ multi-column ordering:
+/// Deterministic legacy sort of pretyped caller metadata, not inferred geometry:
 /// Headlines first, then primary column flow (column_index ASC, y0 ASC, x0 ASC),
 /// then floating sidebars/callouts as typed semantic blocks, then footers.
 #[must_use]
@@ -258,9 +252,22 @@ pub fn compute_reading_order(
     (ordered, edges, aside_count)
 }
 
+fn privacy_projection(resp: &mut ReadingOrderGraphResponse) {
+    resp.status = "metadata_order_unverified".into();
+    resp.document_id.clear();
+    resp.ordered_blocks.clear();
+    resp.reading_order_edges.clear();
+    resp.graph_digest_blake3.clear();
+    resp.reading_order_accuracy = 0.0;
+    resp.accuracy_measured = false;
+    resp.accuracy_sla_met = false;
+    resp.stateless_layout_graph = false; // metadata WAL exists
+    resp.execution_plan = vec!["caller_metadata_sort_not_measured".into()];
+}
+
 pub struct ReadingOrderGraphService {
     repo: Arc<WalEntityRepository>,
-    ledger: Arc<WalUsageLedger>,
+    _ledger: Arc<WalUsageLedger>,
     resilience: Arc<TenantResilienceController>,
     otel: Arc<OtelRingBuffer>,
 }
@@ -269,13 +276,13 @@ impl ReadingOrderGraphService {
     #[must_use]
     pub fn new(
         repo: Arc<WalEntityRepository>,
-        ledger: Arc<WalUsageLedger>,
+        _ledger: Arc<WalUsageLedger>,
         resilience: Arc<TenantResilienceController>,
         otel: Arc<OtelRingBuffer>,
     ) -> Self {
         Self {
             repo,
-            ledger,
+            _ledger,
             resilience,
             otel,
         }
@@ -292,47 +299,24 @@ impl ReadingOrderGraphService {
         self.resilience.check_rate_limit(tenant_id, ts)?;
         validate_request(&req)?;
 
-        let execution_plan = if let Some(dag) = &req.dag {
-            compile_bounded_dag(dag)?.execution_order
-        } else {
-            vec![
-                "xy_cut_layout".into(),
-                "semantic_aside_typing".into(),
-                "kahn_reading_order_sort".into(),
-            ]
-        };
-
-        let request_digest = blake3_hex(&serde_json::to_vec(&req).unwrap_or_default());
-        let id = req
-            .id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                format!(
-                    "rog-{}",
-                    &blake3_hex(format!("{tenant_id}:{request_digest}").as_bytes())[..12]
-                )
-            });
+        if let Some(dag) = &req.dag {
+            compile_bounded_dag(dag)?;
+        }
+        let execution_plan = vec!["caller_metadata_sort_not_measured".into()];
+        let request_digest = blake3_hex(&serde_json::to_vec(&(tenant_id, idempotency_key, &req))?);
+        let id = format!(
+            "rog-{}",
+            blake3_hex(&serde_json::to_vec(&(tenant_id, idempotency_key))?)
+        );
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
         let (ordered_blocks, reading_order_edges, sidebar_callout_count) =
             compute_reading_order(&req.blocks, degraded);
-        let graph_digest_blake3 =
-            blake3_hex(&serde_json::to_vec(&ordered_blocks).unwrap_or_default());
-        let accuracy_sla_met = req.reading_order_accuracy >= MIN_ACCURACY_SLA;
-
-        let status = if degraded {
-            "degraded_xy_cut_fallback".to_string()
-        } else if accuracy_sla_met {
-            "ordered_verified".to_string()
-        } else {
-            "escalated_r38_edge_sort".to_string()
-        };
-
+        let graph_digest_blake3 = blake3_hex(&serde_json::to_vec(&ordered_blocks)?);
+        let status = "metadata_order_unverified".to_string();
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, &id, idempotency_key);
-        chain.push("LAYOUT_VALIDATED", &status, &req.document_id);
-        chain.push(&status, "READING_ORDER_EMITTED", &graph_digest_blake3[..16]);
+        chain.push("METADATA_ONLY", &status, "caller_layout");
 
         let latency_ms = start.elapsed().as_millis() as u64;
         let response = ReadingOrderGraphResponse {
@@ -341,15 +325,16 @@ impl ReadingOrderGraphService {
             feature_id: FEATURE_ID.to_string(),
             version: 1,
             status: status.clone(),
-            document_id: req.document_id,
+            document_id: String::new(),
             page_index: req.page_index,
             column_count: req.column_count,
             ordered_blocks,
             reading_order_edges,
             sidebar_callout_count,
-            reading_order_accuracy: req.reading_order_accuracy,
-            accuracy_sla_met,
-            stateless_layout_graph: req.stateless_layout_graph,
+            reading_order_accuracy: 0.0,
+            accuracy_sla_met: false,
+            accuracy_measured: false,
+            stateless_layout_graph: false,
             graph_digest_blake3,
             degraded_mode: degraded,
             execution_plan,
@@ -359,7 +344,9 @@ impl ReadingOrderGraphService {
             updated_at_ms: ts,
         };
 
-        let payload_json = serde_json::to_string(&response)?;
+        let mut persisted = response.clone();
+        privacy_projection(&mut persisted);
+        let payload_json = serde_json::to_string(&persisted)?;
         let (record, replayed) = self.repo.create_idempotent(FeatureStateRecord {
             id,
             tenant_id: tenant_id.to_string(),
@@ -374,16 +361,11 @@ impl ReadingOrderGraphService {
             updated_at_ms: ts,
         })?;
 
-        if !replayed {
-            self.ledger
-                .record_usage(tenant_id, FEATURE_ID, &record.id, 1)?;
-        }
-
         self.otel.push(OtelEvent {
             feature_id: FEATURE_ID.to_string(),
             tenant_id: tenant_id.to_string(),
-            correlation_id: req.correlation_id.unwrap_or_else(|| record.id.clone()),
-            action: "order_layout".to_string(),
+            correlation_id: record.id.clone(),
+            action: "sort_caller_metadata".to_string(),
             latency_ms,
             degraded,
             timestamp_ms: ts,
@@ -391,9 +373,12 @@ impl ReadingOrderGraphService {
 
         let mut out: ReadingOrderGraphResponse = serde_json::from_str(&record.payload_json)?;
         out.version = record.version;
-        out.status = record.status;
+        privacy_projection(&mut out);
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
+        out.ordered_blocks = response.ordered_blocks;
+        out.reading_order_edges = response.reading_order_edges;
+        out.graph_digest_blake3 = response.graph_digest_blake3;
         Ok((out, replayed))
     }
 
@@ -404,7 +389,7 @@ impl ReadingOrderGraphService {
             .ok_or_else(|| KernelError::NotFound(format!("reading-order graph {id} not found")))?;
         let mut out: ReadingOrderGraphResponse = serde_json::from_str(&record.payload_json)?;
         out.version = record.version;
-        out.status = record.status;
+        privacy_projection(&mut out);
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
         Ok(out)
@@ -419,7 +404,7 @@ impl ReadingOrderGraphService {
                 let mut out: ReadingOrderGraphResponse =
                     serde_json::from_str(&rec.payload_json).ok()?;
                 out.version = rec.version;
-                out.status = rec.status;
+                privacy_projection(&mut out);
                 out.audit_checksum = rec.audit_checksum;
                 out.updated_at_ms = rec.updated_at_ms;
                 Some(out)
@@ -438,15 +423,14 @@ impl ReadingOrderGraphService {
         self.resilience.check_rate_limit(tenant_id, ts)?;
 
         let mut current = self.get(tenant_id, id)?;
-        if let Some(acc) = req.reading_order_accuracy {
-            if !acc.is_finite() || !(0.0..=1.0).contains(&acc) {
-                return Err(KernelError::Validation(
-                    "reading_order_accuracy must be within 0.0..=1.0".into(),
-                ));
-            }
-            current.reading_order_accuracy = acc;
-            current.accuracy_sla_met = acc >= MIN_ACCURACY_SLA;
+        if let Some(acc) = req.reading_order_accuracy
+            && (!acc.is_finite() || !(0.0..=1.0).contains(&acc))
+        {
+            return Err(KernelError::Validation(
+                "reading_order_accuracy must be within 0.0..=1.0".into(),
+            ));
         }
+        // Caller-provided evaluation is not measured evidence.
         if let Some(blocks) = req.blocks {
             validate_blocks(&blocks, current.column_count)?;
             let (ordered, edges, aside_count) =
@@ -461,13 +445,10 @@ impl ReadingOrderGraphService {
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
         current.degraded_mode = degraded;
-        current.status = if degraded {
-            "degraded_xy_cut_fallback".to_string()
-        } else if current.accuracy_sla_met {
-            "ordered_verified".to_string()
-        } else {
-            "escalated_r38_edge_sort".to_string()
-        };
+        current.status = "metadata_order_unverified".into();
+        current.accuracy_sla_met = false;
+        current.accuracy_measured = false;
+        current.reading_order_accuracy = 0.0;
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, id, &current.audit_checksum);
         chain.push("UPDATED", &current.status, "reading_order_refreshed");
@@ -475,7 +456,9 @@ impl ReadingOrderGraphService {
         current.latency_ms = start.elapsed().as_millis() as u64;
         current.updated_at_ms = ts;
 
-        let payload_json = serde_json::to_string(&current)?;
+        let mut persisted = current.clone();
+        privacy_projection(&mut persisted);
+        let payload_json = serde_json::to_string(&persisted)?;
         let updated = self.repo.update_optimistic(
             tenant_id,
             id,
@@ -505,7 +488,7 @@ impl ReadingOrderGraphService {
             &resp.id,
             &resp.audit_checksum,
             resp.degraded_mode,
-            serde_json::to_value(resp).unwrap_or_default(),
+            serde_json::json!({"feature_id":FEATURE_ID,"status":"metadata_order_unverified","version":resp.version}),
         )
     }
 }
@@ -576,7 +559,9 @@ mod tests {
         let (_dir, svc, _, _) = make_service();
         let (resp, replay) = svc.create("t1", "idem-1", sample_req()).unwrap();
         assert!(!replay);
-        assert!(resp.accuracy_sla_met);
+        assert!(!resp.accuracy_sla_met);
+        assert!(!resp.accuracy_measured);
+        assert!(!resp.stateless_layout_graph);
         assert_eq!(resp.sidebar_callout_count, 1);
         assert_eq!(resp.ordered_blocks[0].block_id, "hdr");
         assert_eq!(resp.ordered_blocks[1].block_id, "body-col0");
@@ -584,6 +569,25 @@ mod tests {
         assert_eq!(resp.ordered_blocks[3].block_id, "side-col2");
         assert!(resp.ordered_blocks[3].is_floating_aside);
         assert_eq!(resp.reading_order_edges.len(), 3);
+    }
+
+    #[test]
+    fn metadata_wal_and_events_do_not_retain_document_geometry() {
+        let (_dir, svc, ledger, _) = make_service();
+        let (resp, _) = svc.create("t1", "idem-private", sample_req()).unwrap();
+        assert_eq!(resp.ordered_blocks.len(), 4);
+        let record = svc.repo.get_for_tenant("t1", &resp.id).unwrap();
+        assert!(!record.payload_json.contains("tribune-p1"));
+        assert!(!record.payload_json.contains("body-col0"));
+        let fetched = svc.get("t1", &resp.id).unwrap();
+        assert!(fetched.document_id.is_empty() && fetched.ordered_blocks.is_empty());
+        assert!(fetched.graph_digest_blake3.is_empty());
+        let event = serde_json::to_string(&svc.build_cloudevent(&resp)).unwrap();
+        assert!(!event.contains("body-col0"));
+        let (again, replayed) = svc.create("t1", "idem-private", sample_req()).unwrap();
+        assert!(replayed);
+        assert_eq!(again.ordered_blocks.len(), 4);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
     }
 
     #[test]
@@ -625,7 +629,7 @@ mod tests {
             .unwrap();
         assert_eq!(upd.version, 2);
         assert!(!upd.accuracy_sla_met);
-        assert_eq!(upd.status, "escalated_r38_edge_sort");
+        assert_eq!(upd.status, "metadata_order_unverified");
 
         assert!(matches!(
             svc.update(
@@ -711,7 +715,7 @@ mod tests {
         resilience.set_tenant_degraded("t-deg", true);
         let (resp, _) = svc.create("t-deg", "idem-deg", sample_req()).unwrap();
         assert!(resp.degraded_mode);
-        assert_eq!(resp.status, "degraded_xy_cut_fallback");
+        assert_eq!(resp.status, "metadata_order_unverified");
         assert_eq!(resp.ordered_blocks.last().unwrap().block_id, "side-col2");
     }
 
@@ -727,6 +731,6 @@ mod tests {
             svc.get("t1", &resp.id),
             Err(KernelError::NotFound(_))
         ));
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
     }
 }

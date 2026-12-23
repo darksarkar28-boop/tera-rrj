@@ -1,0 +1,49 @@
+name: R34-F65 geometric reading order
+on:
+  pull_request:
+    paths:
+      - 'ocr/reading-order-graph/**'
+      - 'scripts/ci/test_r34_f65_contract.py'
+      - '.github/workflows/r34-f65-geometric-reading-order.yml'
+  push:
+    branches: [feat/r34-f65-reading-order-graph]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reading-order:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Stage Poppler and synthetic PDF producer
+        working-directory: ocr/reading-order-graph/geometry
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends poppler-utils fonts-dejavu-core
+          python -m pip install --only-binary=:all: --require-hashes -r test-requirements.lock
+      - name: Real PDF multi-column, RTL, anchors and ambiguity fixtures
+        working-directory: ocr/reading-order-graph/geometry
+        run: python -m unittest -v test_reading_order
+      - name: Independent W3C tagged PDF smoke test
+        working-directory: ocr/reading-order-graph/geometry
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/w3c"
+          for kind in word oo; do
+            curl -fLsS --retry 3 --max-time 120 "https://www.w3.org/WAI/WCAG22/working-examples/pdf-reading-order/reading-order-2cols-$kind.pdf" -o "$RUNNER_TEMP/w3c/$kind.pdf"
+          done
+          python test_w3c.py "$RUNNER_TEMP/w3c"
+          curl -fLsS --retry 3 --max-time 120 https://www.cbo.gov/system/files/2026-02/61882-Outlook-2026.pdf -o "$RUNNER_TEMP/cbo.pdf"
+          python test_complex_review.py "$RUNNER_TEMP/cbo.pdf"
+      - name: Rust metadata regressions
+        run: |
+          cargo fmt --manifest-path ocr/reading-order-graph/Cargo.toml -- --check
+          cargo clippy --manifest-path ocr/reading-order-graph/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path ocr/reading-order-graph/Cargo.toml --locked
+          python scripts/ci/test_r34_f65_contract.py
