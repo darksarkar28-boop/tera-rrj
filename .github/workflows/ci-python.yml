@@ -128,9 +128,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libtesseract-dev libleptonica-dev
 
-      - name: Install system dependencies (macOS)
-        if: runner.os == 'macOS' && !matrix.cross-apple
-        run: brew install tesseract leptonica
+      # The default Cargo features build bundled Tesseract and Leptonica on macOS.
+      # Installing the system formula here can spend the whole Intel job building unrelated dependencies.
 
       - name: Force Ninja generator (Windows)
         if: runner.os == 'Windows'

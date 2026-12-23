@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Query, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -66,7 +66,7 @@ fn failure(error: KernelError) -> ApiError {
 }
 
 fn ident(value: &str) -> bool {
-    !value.is_empty()
+    !matches!(value, "" | "." | "..")
         && value.len() <= 128
         && value
             .bytes()
@@ -243,16 +243,25 @@ async fn update<M: ManageConnection<Connection = Client>>(
         .await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteState {
+    version: NonZeroU64,
+}
+
 async fn delete_state<M: ManageConnection<Connection = Client>>(
     State(runtime): State<Arc<Runtime<M>>>,
     Path((feature, id)): Path<(String, String)>,
     headers: HeaderMap,
+    query: Result<Query<DeleteState>, QueryRejection>,
 ) -> Result<StatusCode, ApiError> {
     runtime
         .run(headers, RequiredRole::Write, move |runtime, tenant| {
+            let Query(input) =
+                query.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "INVALID_VERSION"))?;
             runtime
                 .store(&feature)?
-                .soft_delete(tenant, &id)
+                .soft_delete(tenant, &id, input.version.get())
                 .map_err(failure)?;
             Ok(StatusCode::NO_CONTENT)
         })
@@ -387,4 +396,50 @@ pub fn router<M: ManageConnection<Connection = Client>>(
             },
         ))
         .with_state(state))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifiers_survive_browser_path_normalization() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "/",
+            "a/b",
+            "%2e",
+            "space here",
+            &"x".repeat(129),
+        ] {
+            assert!(!ident(bad), "{bad}");
+        }
+        assert!(ident("test.v2_name-1"));
+        assert!(ident(&"x".repeat(128)));
+    }
+
+    #[test]
+    fn delete_query_requires_a_single_positive_version() {
+        for query in [
+            "",
+            "?version=0",
+            "?version=3&version=4",
+            "?version=x",
+            "?version=2&tenant=t",
+            "?version=-3",
+        ] {
+            let uri = format!("/record{query}").parse().unwrap();
+            assert!(Query::<DeleteState>::try_from_uri(&uri).is_err(), "{query}");
+        }
+        let uri = "/record?version=2".parse().unwrap();
+        assert_eq!(
+            Query::<DeleteState>::try_from_uri(&uri)
+                .unwrap()
+                .version
+                .get(),
+            2
+        );
+    }
 }

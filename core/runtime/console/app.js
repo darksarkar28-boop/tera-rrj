@@ -12,7 +12,11 @@ function output(message, value) {
   result.textContent = value === undefined ? "" : JSON.stringify(value, null, 2);
 }
 
+let session = 0;
+
 function clearSession() {
+  session++;
+  controls.disabled = !window.isSecureContext;
   for (const id of ["key", "feature", "record", "idem", "version"]) element(id).value = "";
   element("payload").value = "{}";
   output("Session cleared.");
@@ -26,7 +30,35 @@ function identifier(id, label) {
   return encodeURIComponent(value);
 }
 
+function expectedVersion() {
+  const raw = element("version").value.trim();
+  if (!/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+    throw new Error("Load or enter the current version first.");
+  }
+  return Number(raw);
+}
+
+async function readSuccess(action, response, id) {
+  if (action === "delete") {
+    if (response.status !== 204) throw new Error("Unexpected delete response");
+    return;
+  }
+  if (response.status !== 200 && !(action === "create" && response.status === 201)) {
+    throw new Error("Unexpected response status");
+  }
+  const data = await response.json();
+  if (action === "usage") {
+    if (!Number.isSafeInteger(data?.units) || data.units < 0) throw new Error("Invalid usage");
+  } else {
+    if (data?.id !== id || !Number.isSafeInteger(data.version) || data.version < 1 ||
+        typeof data.payload_json !== "string") throw new Error("Invalid record");
+    JSON.parse(data.payload_json);
+  }
+  return data;
+}
+
 async function act(action) {
+  const currentSession = session;
   const key = element("key").value.trim();
   if (!key || !/^[!-~]{1,4096}$/.test(key)) {
     output("Enter a valid tenant API key.");
@@ -43,6 +75,7 @@ async function act(action) {
       const feature = identifier("feature", "feature");
       url = `/api/v1/features/${feature}/state`;
       if (action !== "create") url += `/${id}`;
+      if (action === "delete") url += `?version=${expectedVersion()}`;
       if (action === "create" || action === "update") {
         let payload;
         try { payload = JSON.parse(element("payload").value); }
@@ -53,9 +86,7 @@ async function act(action) {
           headers["Idempotency-Key"] = element("idem").value.trim();
           body = JSON.stringify({ id, payload });
         } else {
-          const version = Number(element("version").value);
-          if (!Number.isSafeInteger(version) || version < 1) throw new Error("Load or enter the current version first.");
-          body = JSON.stringify({ version, payload });
+          body = JSON.stringify({ version: expectedVersion(), payload });
         }
       }
     }
@@ -72,7 +103,7 @@ async function act(action) {
       method, headers, body, cache: "no-store", mode: "same-origin", credentials: "omit",
       redirect: "error", signal: AbortSignal.timeout(15000),
     });
-    const data = response.status === 204 ? undefined : await response.json().catch(() => undefined);
+    if (session !== currentSession) return;
     if (!response.ok) {
       const messages = {
         400: "The request was invalid.",
@@ -87,10 +118,16 @@ async function act(action) {
       output(messages[response.status] || `Request failed (HTTP ${response.status}).`);
       return;
     }
-    if (action !== "usage" && Number.isSafeInteger(data?.version)) {
-      element("version").value = data.version;
+    let data;
+    try {
+      data = await readSuccess(action, response, element("record").value.trim());
+    } catch {
+      if (session === currentSession) output("Unexpected server response. Reload before retrying.");
+      return;
     }
-    if (action === "get" && typeof data?.payload_json === "string") {
+    if (session !== currentSession) return;
+    if (action !== "usage" && action !== "delete") {
+      element("version").value = data.version;
       element("payload").value = data.payload_json;
     }
     if (action === "delete") {
@@ -103,9 +140,9 @@ async function act(action) {
           delete: "Record deleted.", usage: "Tenant usage loaded." }[action];
     output(message, data);
   } catch {
-    output("The request did not finish. Reload before retrying; keep the same idempotency key when retrying a create.");
+    if (session === currentSession) output("The request did not finish. Reload before retrying. Keep the same idempotency key when retrying a create.");
   } finally {
-    controls.disabled = false;
+    if (session === currentSession) controls.disabled = false;
   }
 }
 
@@ -120,6 +157,7 @@ if (!window.isSecureContext) {
   }
   for (const id of ["key", "feature", "record"]) {
     element(id).addEventListener("input", () => {
+      element("idem").value = "";
       element("version").value = "";
       element("payload").value = "{}";
       output("No record loaded.");

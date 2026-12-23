@@ -7,15 +7,28 @@ Every branch targeting `main` MUST pass all of the following with **0 errors and
 # Rust formatting, strict clippy, and unit/integration tests
 cargo fmt --all -- --check
 cargo clippy --workspace --exclude pdfocr-wasm --exclude pdfocr-napi --exclude pdfocr-python --all-targets -- -D warnings
-cargo test -p tera-rrj-auth -p tera-rrj-adaptive --all-targets
+cargo clippy --locked -p tera-rrj-auth -p tera-rrj-kernel --all-targets -- -D warnings
+cargo test --locked -p tera-rrj-auth -p tera-rrj-kernel --all-targets
+
+# Set TERA_RRJ_TEST_DATABASE_URL to a fresh disposable PostgreSQL database.
+python3 -m pip install -r scripts/db/requirements.txt
+python3 -m unittest discover -s scripts/db -p "test_*.py" -v
+TERA_RRJ_DATABASE_URL="${TERA_RRJ_TEST_DATABASE_URL:?}" python3 scripts/db/migrate_postgres.py
+for spec in auth:postgres kernel:postgres runtime:serve; do
+  cargo clippy --locked -p "tera-rrj-${spec%:*}" --features "${spec#*:}" --all-targets -- -D warnings || exit 1
+  cargo test --locked -p "tera-rrj-${spec%:*}" --features "${spec#*:}" || exit 1
+done
+cargo build --locked --release -p tera-rrj-runtime --features serve -j 2
 
 # Python contract & model verification
 python3 -m py_compile packages/python/pdfocr/models.py
-python3 -m unittest discover -s packages/python/tests -p "test_r34_*.py" -v
+python3 -m unittest discover -s scripts/ci -p test_check_stacked_features.py
+# On a feature branch, use its real base ref and standalone manifest selection.
+python3 scripts/ci/check_stacked_features.py "$(git rev-parse origin/prod/foundation-80pr)" "$(git rev-parse HEAD)" --head-ref="$(git branch --show-current)"
 
 # Fail-closed PR evidence & diff verification gate
 node --test scripts/ci/verify-pr-evidence.test.mjs
-node scripts/ci/verify-pr-evidence.mjs --pr-body <pr_body.md> --diff <branch.diff> --test-report <report.json>
+node scripts/ci/verify-pr-evidence.mjs --pr-body pr_body.md --diff branch.diff --test-report report.json
 ```
 
 ## 2. Exact 4-Layer 100% Production Completion Checklist

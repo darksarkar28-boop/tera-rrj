@@ -320,12 +320,55 @@ async fn postgres_api_enforces_auth_scope_and_lifecycle() {
         .1["units"],
         0
     );
+    for suffix in [
+        "",
+        "?version=0",
+        "?version=-1",
+        "?version=2&version=1",
+        "?version=2&extra=1",
+        "?version=18446744073709551616",
+    ] {
+        let url = format!("{item}{suffix}");
+        assert_eq!(
+            request(&app, "DELETE", &url, Some("runtime-key-a"), None, None).await,
+            (StatusCode::BAD_REQUEST, json!({"code":"INVALID_VERSION"})),
+            "{url}"
+        );
+    }
+    let current = format!("{item}?version=2");
+    for (key, status) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some("runtime-view"), StatusCode::FORBIDDEN),
+        (Some("runtime-key-b"), StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(
+            request(&app, "DELETE", &current, key, None, None).await.0,
+            status
+        );
+    }
+    let owner = Some("runtime-key-a");
     assert_eq!(
-        request(&app, "DELETE", item, Some("runtime-key-a"), None, None)
-            .await
-            .0,
-        StatusCode::NO_CONTENT
+        request(
+            &app,
+            "DELETE",
+            &format!("{item}?version=1"),
+            owner,
+            None,
+            None
+        )
+        .await,
+        (StatusCode::CONFLICT, json!({"code":"VERSION_CONFLICT"}))
     );
+    let live = request(&app, "GET", item, owner, None, None).await;
+    assert_eq!(live.0, StatusCode::OK);
+    assert_eq!(live.1["version"], 2);
+    assert_eq!(live.1["payload_json"], r#"{"x":2}"#);
+    for status in [StatusCode::NO_CONTENT, StatusCode::NOT_FOUND] {
+        assert_eq!(
+            request(&app, "DELETE", &current, owner, None, None).await.0,
+            status
+        );
+    }
     assert_eq!(
         request(
             &app,

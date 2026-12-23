@@ -97,11 +97,24 @@ cargo run --locked -p tera-rrj-runtime --features serve
 The API serves POST `/api/v1/features/{feature}/state`, GET/PUT/DELETE
 `/api/v1/features/{feature}/state/{id}`, and GET `/api/v1/usage` using
 explicit API-key or bearer credentials. POST requires an `Idempotency-Key`
-and JSON with `id` and `payload`; PUT requires `version` and `payload`.
+and JSON with `id` and `payload`. PUT requires `version` and `payload`.
+For DELETE, supply the revision from the last successful read or write, for
+example `DELETE /api/v1/features/smoke/state/one?version=2`. A missing, zero,
+duplicate or malformed version returns 400. A stale writer receives 409
+without changing the record. Inspect the latest version and ask the user to
+confirm again before retrying. A successful delete returns 204, preserves
+charged usage and prevents resurrection by replay. Missing, already deleted
+and other tenants' records return 404 to an authorized writer.
+
+Deploy the console and API together. Update external clients to send the
+version before upgrading servers, drain old writers during the switch and
+preserve query strings at the proxy. Older servers ignore the precondition,
+so disable deletes at the proxy during any mixed-version rollout or rollback.
+No database migration or environment change is needed for this contract.
 The tenant is derived from the verified credential, never from the body.
 Cookie-only authentication is not enabled on this API. The usage route reports
-recorded usage; this generic API does not execute feature engines or charge for
-generic state edits. Production features still need to be wired to their own
+recorded usage. A new state record consumes one unit atomically. Replays and
+state edits incur no extra charge. Production features still need their own
 routes and quota charging. The existing PdfOcr CLI is unchanged.
 
 ### Rotating bearer keys

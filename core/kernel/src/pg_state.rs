@@ -4,7 +4,7 @@ use std::io;
 use postgres_native_tls::MakeTlsConnector;
 use r2d2_postgres::{
     PostgresConnectionManager,
-    postgres::{Client, IsolationLevel, Row},
+    postgres::{Client, IsolationLevel, Row, Transaction},
     r2d2::{ManageConnection, Pool, PooledConnection},
 };
 
@@ -251,22 +251,14 @@ impl<M: ManageConnection<Connection = Client>> PgFeatureStore<M> {
             .collect()
     }
 
-    pub fn update_optimistic(
+    // Hold the row lock through the mutation so competing writes cannot both consume a version.
+    fn lock_version(
         &self,
+        tx: &mut Transaction<'_>,
         tenant_id: &str,
         id: &str,
         expected_version: u64,
-        status: &str,
-        payload_json: &str,
-        audit_checksum: &str,
-    ) -> Result<FeatureStateRecord, KernelError> {
-        live_payload(status, payload_json)?;
-        let mut conn = self.connection()?;
-        let mut tx = conn
-            .build_transaction()
-            .isolation_level(IsolationLevel::ReadCommitted)
-            .start()
-            .map_err(|_| db_error("cannot begin feature state update"))?;
+    ) -> Result<(), KernelError> {
         let version: i64 = tx
             .query_opt(
                 "SELECT version FROM tera_rrj.tera_rrj_feature_state
@@ -283,6 +275,26 @@ impl<M: ManageConnection<Connection = Client>> PgFeatureStore<M> {
                 actual,
             });
         }
+        Ok(())
+    }
+
+    pub fn update_optimistic(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        expected_version: u64,
+        status: &str,
+        payload_json: &str,
+        audit_checksum: &str,
+    ) -> Result<FeatureStateRecord, KernelError> {
+        live_payload(status, payload_json)?;
+        let mut conn = self.connection()?;
+        let mut tx = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .map_err(|_| db_error("cannot begin feature state update"))?;
+        self.lock_version(&mut tx, tenant_id, id, expected_version)?;
         let stmt = format!(
             "UPDATE tera_rrj.tera_rrj_feature_state SET status=$4, payload_json=$5,
             audit_checksum=$6, updated_at_ms=GREATEST(updated_at_ms,$7), version=version+1
@@ -312,18 +324,27 @@ impl<M: ManageConnection<Connection = Client>> PgFeatureStore<M> {
         &self,
         tenant_id: &str,
         id: &str,
+        expected_version: u64,
     ) -> Result<FeatureStateRecord, KernelError> {
+        let mut conn = self.connection()?;
+        let mut tx = conn
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .map_err(|_| db_error("cannot begin feature state delete"))?;
+        self.lock_version(&mut tx, tenant_id, id, expected_version)?;
         let stmt = format!("UPDATE tera_rrj.tera_rrj_feature_state SET status='deleted',
             deleted_at_ms=GREATEST(updated_at_ms,$4), updated_at_ms=GREATEST(updated_at_ms,$4), version=version+1
             WHERE feature_id=$1 AND tenant_id=$2 AND id=$3 AND deleted_at_ms IS NULL RETURNING {COLUMNS}");
-        let row = self
-            .connection()?
-            .query_opt(
+        let row = tx
+            .query_one(
                 &stmt,
                 &[&self.feature_id, &tenant_id, &id, &sql_num(now_ms())?],
             )
-            .map_err(|_| db_error("cannot delete feature state"))?
-            .ok_or_else(|| KernelError::NotFound("feature record not found".into()))?;
-        decode(row)
+            .map_err(|_| db_error("cannot delete feature state"))?;
+        let deleted = decode(row)?;
+        tx.commit()
+            .map_err(|_| db_error("cannot commit feature state delete"))?;
+        Ok(deleted)
     }
 }

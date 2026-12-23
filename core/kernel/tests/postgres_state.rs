@@ -125,7 +125,7 @@ fn delete_cannot_resurrect_and_pagination_is_tenant_and_feature_scoped() {
             .id,
         "2"
     );
-    let deleted = a.soft_delete("tenant-a", "1").unwrap();
+    let deleted = a.soft_delete("tenant-a", "1", 1).unwrap();
     assert_eq!(deleted.status, "deleted");
     assert!(deleted.deleted_at_ms.is_some());
     assert!(a.get_for_tenant("tenant-a", "1").unwrap().is_none());
@@ -142,4 +142,41 @@ fn delete_cannot_resurrect_and_pagination_is_tenant_and_feature_scoped() {
         a.update_optimistic("tenant-a", "1", 2, "active", "{}", "a"),
         Err(KernelError::NotFound(_))
     ));
+}
+
+#[test]
+fn a_delete_racing_an_update_cannot_remove_the_winning_revision() {
+    let writer = store("test-delete-race");
+    let deleter = store("test-delete-race");
+    writer
+        .create_idempotent(record("tenant", "id", "key"))
+        .unwrap();
+    let gate = Arc::new(Barrier::new(2));
+    let other = Arc::clone(&gate);
+    let worker = thread::spawn(move || {
+        other.wait();
+        writer.update_optimistic("tenant", "id", 1, "done", "{}", "audit")
+    });
+    gate.wait();
+    let removed = deleter.soft_delete("tenant", "id", 1);
+    let updated = worker.join().unwrap();
+    let live = deleter.get_for_tenant("tenant", "id").unwrap();
+    match (removed, updated) {
+        (Ok(tombstone), Err(KernelError::NotFound(_))) => {
+            assert_eq!(tombstone.version, 2);
+            assert!(tombstone.deleted_at_ms.is_some());
+            assert!(live.is_none());
+        }
+        (
+            Err(KernelError::VersionConflict {
+                expected: 1,
+                actual: 2,
+            }),
+            Ok(saved),
+        ) => {
+            assert_eq!(saved.version, 2);
+            assert_eq!(live, Some(saved));
+        }
+        other => panic!("inconsistent mutation results: {other:?}"),
+    }
 }
