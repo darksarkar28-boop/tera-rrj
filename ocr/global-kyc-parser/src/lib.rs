@@ -1,13 +1,10 @@
 //! Feature `R34-F58`: Global ID, Passport, Aadhaar & KYC Document Parser (`ocr/global-kyc-parser`).
 //!
-//! Supports `passport_mrz`, `aadhaar_qr`, `pan_card`, `national_id`, `drivers_license`, and
-//! `emirates_id` with ICAO 9303 MRZ check-digit verification (weights 7-3-1 mod 10), Aadhaar
-//! 12-digit masking (last 4 digits only), R08 instant PII redaction (raw ID numbers and raw MRZ
-//! lines are never persisted in WAL or returned in API responses), glare/blur quality rejection,
-//! tamper-check scoring, R38 expiry verification, and >99% MRZ/QR decode accuracy SLA tracking.
+//! The persisted legacy service accepts supplied metadata only and never
+//! certifies identity, transport redaction, quality, or decode accuracy.
+//! A separate local crop worker performs actual TD3 checksum and QR decoding.
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tera_rrj_kernel::{
@@ -15,6 +12,7 @@ use tera_rrj_kernel::{
     OtelRingBuffer, TenantResilienceController, WalEntityRepository, WalUsageLedger,
     compile_bounded_dag,
 };
+use zeroize::{Zeroize, Zeroizing};
 
 pub const FEATURE_ID: &str = "R34-F58";
 pub const ROUTE_SHORT: &str = "/api/v2/tera_rrj/global-kyc-parser";
@@ -65,7 +63,7 @@ pub struct GlobalKycParserRequest {
 }
 
 fn default_decode_accuracy() -> f64 {
-    0.994
+    0.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,16 +124,6 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn blake3_hex(bytes: &[u8]) -> String {
-    hex::encode(blake3::hash(bytes).as_bytes())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
-
 /// Converts unix timestamp in milliseconds to `(year, month, day)` in UTC using
 /// Howard Hinnant's civil-from-days algorithm.
 fn current_utc_ymd(ts_ms: u64) -> (i32, u32, u32) {
@@ -152,10 +140,50 @@ fn current_utc_ymd(ts_ms: u64) -> (i32, u32, u32) {
     (year as i32, m as u32, d as u32)
 }
 
+fn valid_date(year: i32, month: u32, day: u32) -> bool {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    };
+    (1..=9999).contains(&year) && day >= 1 && day <= max
+}
+
+fn short_date(value: &str) -> Option<(i32, u32, u32)> {
+    if value.len() != 6 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let y: i32 = value[..2].parse().ok()?;
+    let m: u32 = value[2..4].parse().ok()?;
+    let d: u32 = value[4..].parse().ok()?;
+    if valid_date(1900 + y, m, d) || valid_date(2000 + y, m, d) {
+        Some((y, m, d))
+    } else {
+        None
+    }
+}
+
 fn parse_iso_ymd(date_str: &str) -> Result<(i32, u32, u32), KernelError> {
     let trimmed = date_str.trim();
     let bytes = trimmed.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+    if bytes.len() != 10
+        || !trimmed.is_ascii()
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[..4]
+            .iter()
+            .chain(&bytes[5..7])
+            .chain(&bytes[8..])
+            .all(u8::is_ascii_digit)
+    {
         return Err(KernelError::Validation(
             "expiry_date must be formatted as YYYY-MM-DD".into(),
         ));
@@ -169,7 +197,7 @@ fn parse_iso_ymd(date_str: &str) -> Result<(i32, u32, u32), KernelError> {
     let day: u32 = trimmed[8..10]
         .parse()
         .map_err(|_| KernelError::Validation("expiry_date day is invalid".into()))?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !valid_date(year, month, day) {
         return Err(KernelError::Validation(
             "expiry_date month or day out of range".into(),
         ));
@@ -184,7 +212,7 @@ fn is_expiry_valid(expiry_date: Option<&str>, ts_ms: u64) -> Result<bool, Kernel
             let today = current_utc_ymd(ts_ms);
             Ok(exp >= today)
         }
-        _ => Ok(true),
+        _ => Ok(false),
     }
 }
 
@@ -192,17 +220,19 @@ fn icao_char_value(ch: char) -> Result<u32, KernelError> {
     match ch {
         '0'..='9' => Ok(ch as u32 - '0' as u32),
         'A'..='Z' => Ok(ch as u32 - 'A' as u32 + 10),
-        'a'..='z' => Ok(ch as u32 - 'a' as u32 + 10),
         '<' => Ok(0),
-        _ => Err(KernelError::Validation(format!(
-            "invalid ICAO 9303 MRZ character: '{ch}'"
-        ))),
+        _ => Err(KernelError::Validation("invalid ICAO MRZ character".into())),
     }
 }
 
 /// Computes the ICAO Doc 9303 check digit using repeating weights `7, 3, 1` modulo 10.
 pub fn icao_9303_check_digit(input: &str) -> Result<u8, KernelError> {
     const WEIGHTS: [u32; 3] = [7, 3, 1];
+    if input.len() > 88 || !input.is_ascii() {
+        return Err(KernelError::Validation(
+            "MRZ input outside supported bound".into(),
+        ));
+    }
     let mut sum: u32 = 0;
     for (idx, ch) in input.chars().enumerate() {
         let val = icao_char_value(ch)?;
@@ -222,41 +252,79 @@ fn check_digit_matches(data: &str, check_char: char) -> bool {
     check_char.to_digit(10) == Some(u32::from(expected))
 }
 
-/// Verifies an ICAO 9303 MRZ line.
-///
-/// For 44-character TD3 passport line 2, verifies all 5 check digits:
-/// document number, date of birth, expiry date, optional personal number, and composite.
-/// For other MRZ strings of length >= 2, verifies the trailing check digit over the prefix.
+/// Strict lower TD3 line subset, based on ICAO Doc 9303 Part 4 sections 4.2.2.2/4.2.4.
 #[must_use]
-pub fn verify_icao_9303_mrz_line(mrz_line: &str) -> bool {
-    let normalized = mrz_line.trim().to_ascii_uppercase();
-    if normalized.len() == 44 {
-        let chars: Vec<char> = normalized.chars().collect();
-        let doc_num_ok = check_digit_matches(&normalized[0..9], chars[9]);
-        let dob_ok = check_digit_matches(&normalized[13..19], chars[19]);
-        let exp_ok = check_digit_matches(&normalized[21..27], chars[27]);
-        let opt_ok = check_digit_matches(&normalized[28..42], chars[42]);
-        let composite_material = format!(
-            "{}{}{}",
-            &normalized[0..10],
-            &normalized[13..20],
-            &normalized[21..43]
-        );
-        let composite_ok = check_digit_matches(&composite_material, chars[43]);
-        return doc_num_ok && dob_ok && exp_ok && opt_ok && composite_ok;
+pub fn verify_icao_9303_mrz_line(line: &str) -> bool {
+    if line.len() != 44
+        || !line
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'<')
+    {
+        return false;
     }
-    if normalized.len() >= 2 {
-        let split = normalized.len() - 1;
-        let check_char = match normalized.chars().last() {
-            Some(c) => c,
-            None => return false,
-        };
-        return check_digit_matches(&normalized[..split], check_char);
+    let b = line.as_bytes();
+    if !b[..9].iter().any(|x| x.is_ascii_alphanumeric())
+        || !b[9].is_ascii_digit()
+        || !b[10..13].iter().all(u8::is_ascii_uppercase)
+        || !b[19].is_ascii_digit()
+        || !b[27].is_ascii_digit()
+        || !b[43].is_ascii_digit()
+        || !matches!(b[20], b'M' | b'F' | b'<')
+        || short_date(&line[13..19]).is_none()
+        || short_date(&line[21..27]).is_none()
+    {
+        return false;
     }
-    false
+    let composite_material = Zeroizing::new(format!(
+        "{}{}{}",
+        &line[0..10],
+        &line[13..20],
+        &line[21..43]
+    ));
+    check_digit_matches(&line[0..9], char::from(b[9]))
+        && check_digit_matches(&line[13..19], char::from(b[19]))
+        && check_digit_matches(&line[21..27], char::from(b[27]))
+        && check_digit_matches(&line[28..42], char::from(b[42]))
+        && check_digit_matches(&composite_material, char::from(b[43]))
 }
 
-/// Masks a raw ID number for safe persistence and display under R08 instant PII redaction.
+/// A two-line syntactic/checksum check, not authenticity or identity verification.
+/// Expiry uses an explicit conservative ±20-year policy around current UTC; other years are uncertain.
+pub fn td3_review(upper: &str, lower: &str, ts_ms: u64) -> serde_json::Value {
+    let upper_valid = upper.len() == 44
+        && upper.bytes().all(|b| b.is_ascii_uppercase() || b == b'<')
+        && upper.starts_with('P')
+        && upper.as_bytes()[2..5].iter().all(u8::is_ascii_uppercase)
+        && upper[5..].contains("<<")
+        && upper.as_bytes()[5].is_ascii_uppercase();
+    let checksum = verify_icao_9303_mrz_line(lower);
+    let expiry = if upper_valid && checksum {
+        let today = current_utc_ymd(ts_ms);
+        let (yy, m, d) = short_date(&lower[21..27]).expect("validated date");
+        let years: Vec<_> = (today.0 - 20..=today.0 + 20)
+            .filter(|year| year % 100 == yy && valid_date(*year, m, d))
+            .collect();
+        if years.len() == 1 {
+            if (years[0], m, d) >= today {
+                "not_expired_by_window"
+            } else {
+                "expired_by_window"
+            }
+        } else {
+            "uncertain"
+        }
+    } else {
+        "uncertain"
+    };
+    serde_json::json!({"td3_grammar_and_checksums_match": upper_valid && checksum,
+        "expiry_review": expiry, "authenticity_verified": false, "kyc_approved": false, "review_required": true})
+}
+
+pub fn current_time_ms() -> u64 {
+    now_ms()
+}
+
+/// Compatibility display helper only; do not persist its output or claim R08 redaction.
 /// Aadhaar 12-digit values are strictly masked to `XXXX-XXXX-<last4>`.
 #[must_use]
 pub fn redact_id_number(id_type: &str, raw_id_number: &str) -> String {
@@ -297,14 +365,19 @@ fn validate_unit_score(name: &str, value: f64) -> Result<(), KernelError> {
 }
 
 pub fn validate_request(req: &GlobalKycParserRequest, ts_ms: u64) -> Result<bool, KernelError> {
-    if req.document_id.trim().is_empty() {
+    if req.document_id.trim().is_empty()
+        || req.document_id.len() > 512
+        || req.id.as_ref().is_some_and(|s| s.len() > 512)
+        || req
+            .holder_name_initial
+            .as_ref()
+            .is_some_and(|s| s.len() > 128)
+        || req.correlation_id.as_ref().is_some_and(|s| s.len() > 512)
+    {
         return Err(KernelError::Validation("document_id is required".into()));
     }
     if !ALLOWED_ID_TYPES.contains(&req.id_type.as_str()) {
-        return Err(KernelError::Validation(format!(
-            "unsupported id_type: {}",
-            req.id_type
-        )));
+        return Err(KernelError::Validation("unsupported id_type".into()));
     }
     let country = req.issuing_country.trim();
     if country.len() < 2 || country.len() > 3 || !country.bytes().all(|b| b.is_ascii_alphabetic()) {
@@ -312,16 +385,20 @@ pub fn validate_request(req: &GlobalKycParserRequest, ts_ms: u64) -> Result<bool
             "issuing_country must be a 2- or 3-letter ISO country code".into(),
         ));
     }
-    if req.raw_id_number.trim().is_empty() {
+    if req.raw_id_number.trim().is_empty()
+        || req.raw_id_number.len() > 128
+        || req.mrz_line.as_ref().is_some_and(|s| s.len() > 90)
+    {
         return Err(KernelError::Validation("raw_id_number is required".into()));
     }
     if req.id_type == "aadhaar_qr" {
-        let digits: String = req
-            .raw_id_number
-            .chars()
-            .filter(|c| c.is_ascii_digit())
-            .collect();
-        if digits.len() != 12 {
+        let digits = req.raw_id_number.bytes().filter(u8::is_ascii_digit).count();
+        if digits != 12
+            || !req
+                .raw_id_number
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b' ' | b'-'))
+        {
             return Err(KernelError::Validation(
                 "aadhaar_qr raw_id_number must contain exactly 12 digits".into(),
             ));
@@ -348,9 +425,40 @@ pub fn validate_request(req: &GlobalKycParserRequest, ts_ms: u64) -> Result<bool
     is_expiry_valid(req.expiry_date.as_deref(), ts_ms)
 }
 
+fn sanitize(out: &mut GlobalKycParserResponse, status: &str) {
+    if !status.starts_with("metadata_") {
+        out.id.clear();
+        out.document_id.clear();
+        out.mrz_checksum_valid = false;
+    }
+    out.issuing_country.clear();
+    out.redacted_id_preview = "[redacted]".into();
+    out.id_number_sha256.clear();
+    out.mrz_line_sha256 = None;
+    out.holder_name_initial = None;
+    out.expiry_date = None;
+    out.status_note = None;
+    out.pii_redacted_in_transit = false;
+    out.expiry_valid = false;
+    out.glare_score = 0.0;
+    out.blur_score = 0.0;
+    out.quality_rejected = true;
+    out.tamper_score = 0.0;
+    out.tamper_detected = false;
+    out.mrz_qr_decode_accuracy = 0.0;
+    out.sla_accuracy_met = false;
+    out.execution_plan = vec!["metadata_review_only".into()];
+    out.status = if out.degraded_mode {
+        "metadata_degraded_review_required"
+    } else {
+        "metadata_review_required"
+    }
+    .into();
+}
+
 pub struct GlobalKycParserService {
     repo: Arc<WalEntityRepository>,
-    ledger: Arc<WalUsageLedger>,
+    fingerprint_key: Option<Zeroizing<[u8; 32]>>,
     resilience: Arc<TenantResilienceController>,
     otel: Arc<OtelRingBuffer>,
 }
@@ -358,95 +466,96 @@ pub struct GlobalKycParserService {
 impl GlobalKycParserService {
     pub fn new(
         repo: Arc<WalEntityRepository>,
-        ledger: Arc<WalUsageLedger>,
+        _ledger: Arc<WalUsageLedger>,
         resilience: Arc<TenantResilienceController>,
         otel: Arc<OtelRingBuffer>,
     ) -> Self {
+        // Compatibility constructor is read-only until an operator supplies a stable secret.
         Self {
             repo,
-            ledger,
+            fingerprint_key: None,
             resilience,
             otel,
         }
+    }
+
+    /// Deployment must provide stable secret key material for replay across restart.
+    pub fn new_with_key(
+        repo: Arc<WalEntityRepository>,
+        resilience: Arc<TenantResilienceController>,
+        otel: Arc<OtelRingBuffer>,
+        key: [u8; 32],
+    ) -> Self {
+        let fingerprint_key = if key == [0; 32] {
+            None
+        } else {
+            Some(Zeroizing::new(key))
+        };
+        Self {
+            repo,
+            fingerprint_key,
+            resilience,
+            otel,
+        }
+    }
+
+    fn token<T: Serialize>(&self, domain: &str, value: &T) -> Result<String, KernelError> {
+        let key = self
+            .fingerprint_key
+            .as_ref()
+            .ok_or_else(|| KernelError::Validation("metadata secret unavailable".into()))?;
+        let bytes = Zeroizing::new(serde_json::to_vec(&(domain, value))?);
+        Ok(blake3::keyed_hash(key, &bytes).to_hex().to_string())
     }
 
     pub fn create(
         &self,
         tenant_id: &str,
         idempotency_key: &str,
-        req: GlobalKycParserRequest,
+        mut req: GlobalKycParserRequest,
     ) -> Result<(GlobalKycParserResponse, bool), KernelError> {
         let start = Instant::now();
         let ts = now_ms();
         self.resilience.check_rate_limit(tenant_id, ts)?;
-        let expiry_valid = validate_request(&req, ts)?;
-
-        let execution_plan = if let Some(dag) = &req.dag {
-            compile_bounded_dag(dag)?.execution_order
-        } else {
-            vec![
-                "quality_glare_blur_gate".into(),
-                "mrz_qr_icao9303_decode_verify".into(),
-                "r08_instant_pii_redaction".into(),
-                "tamper_and_r38_expiry_check".into(),
-            ]
-        };
-
-        let request_digest = blake3_hex(&serde_json::to_vec(&req).unwrap_or_default());
-        let id = req
-            .id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                format!(
-                    "f58-{}",
-                    &blake3_hex(format!("{tenant_id}:{request_digest}").as_bytes())[..12]
-                )
+        let supplied_expiry_valid = validate_request(&req, ts)?;
+        if let Some(dag) = &req.dag {
+            compile_bounded_dag(dag)?;
+        }
+        let idem = self.token("idem", &(tenant_id, idempotency_key))?;
+        let request_digest = self.token("request", &(tenant_id, &req))?;
+        let id = format!("f58-{idem}");
+        let document_id = self.token("document", &(tenant_id, &req.document_id))?;
+        let mrz_checksum_valid = req.id_type == "passport_mrz"
+            && req.mrz_line.as_deref().is_some_and(|mrz| {
+                verify_icao_9303_mrz_line(mrz)
+                    && mrz[..9].trim_end_matches('<') == req.raw_id_number
+                    && req
+                        .expiry_date
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|date| {
+                            parse_iso_ymd(date).is_ok()
+                                && format!("{}{}{}", &date[2..4], &date[5..7], &date[8..10])
+                                    == mrz[21..27]
+                        })
             });
-
-        // R08 instant PII redaction: hash with tenant salt, mask raw ID, drop raw values before WAL write.
-        let normalized_id: String = req
-            .raw_id_number
-            .trim()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .collect::<String>()
-            .to_ascii_uppercase();
-        let redacted_id_preview = redact_id_number(&req.id_type, &req.raw_id_number);
-        let id_number_sha256 =
-            sha256_hex(format!("tenant={tenant_id}|id={normalized_id}").as_bytes());
-
-        let (mrz_line_sha256, mrz_checksum_valid, mrz_present) = match req.mrz_line.as_deref() {
-            Some(mrz) if !mrz.trim().is_empty() => {
-                let norm_mrz = mrz.trim().to_ascii_uppercase();
-                let hash = sha256_hex(format!("tenant={tenant_id}|mrz={norm_mrz}").as_bytes());
-                let valid = verify_icao_9303_mrz_line(&norm_mrz);
-                (Some(hash), valid, true)
-            }
-            _ => (None, req.id_type != "passport_mrz", false),
-        };
-
-        let tamper_detected = req.tamper_score >= MAX_TAMPER_SCORE;
-        let sla_accuracy_met = req.mrz_qr_decode_accuracy >= TARGET_MRZ_QR_ACCURACY;
+        // Caller metadata can only request review; never certify quality, expiry, authenticity or KYC.
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
-
         let status = if degraded {
-            "degraded_fallback".to_string()
-        } else if tamper_detected {
-            "tamper_flagged".to_string()
-        } else if !expiry_valid {
-            "expired_document".to_string()
-        } else if req.id_type == "passport_mrz" && mrz_present && !mrz_checksum_valid {
-            "mrz_checksum_failed".to_string()
+            "metadata_degraded_review_required"
+        } else if !supplied_expiry_valid {
+            "metadata_expiry_review_required"
         } else {
-            "verified_kyc_parsed".to_string()
-        };
-
-        let mut chain = AuditChain::new(FEATURE_ID, tenant_id, &id, idempotency_key);
-        chain.push("QUALITY_GATE", &status, &id_number_sha256[..16]);
-        chain.push("PII_REDACTED", &status, "r08_raw_id_dropped");
-
+            "metadata_review_required"
+        }
+        .to_string();
+        let mut chain = AuditChain::new(FEATURE_ID, tenant_id, &id, &idem);
+        chain.push("METADATA_RECEIVED", &status, "review_only");
+        req.raw_id_number.zeroize();
+        req.mrz_line.zeroize();
+        req.holder_name_initial.zeroize();
+        req.expiry_date.zeroize();
         let latency_ms = start.elapsed().as_millis() as u64;
         let response = GlobalKycParserResponse {
             id: id.clone(),
@@ -454,33 +563,27 @@ impl GlobalKycParserService {
             feature_id: FEATURE_ID.to_string(),
             version: 1,
             status: status.clone(),
-            document_id: req.document_id,
+            document_id,
             id_type: req.id_type,
-            issuing_country: req.issuing_country.trim().to_ascii_uppercase(),
-            redacted_id_preview,
-            id_number_sha256,
-            mrz_line_sha256,
+            issuing_country: String::new(),
+            redacted_id_preview: "[redacted]".into(),
+            id_number_sha256: String::new(),
+            mrz_line_sha256: None,
             mrz_checksum_valid,
-            pii_redacted_in_transit: true,
-            holder_name_initial: req
-                .holder_name_initial
-                .map(|s| s.trim().to_ascii_uppercase())
-                .filter(|s| !s.is_empty()),
-            expiry_date: req
-                .expiry_date
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-            expiry_valid,
-            glare_score: req.glare_score,
-            blur_score: req.blur_score,
-            quality_rejected: false,
-            tamper_score: req.tamper_score,
-            tamper_detected,
-            mrz_qr_decode_accuracy: req.mrz_qr_decode_accuracy,
-            sla_accuracy_met,
+            pii_redacted_in_transit: false,
+            holder_name_initial: None,
+            expiry_date: None,
+            expiry_valid: false,
+            glare_score: 0.0,
+            blur_score: 0.0,
+            quality_rejected: true,
+            tamper_score: 0.0,
+            tamper_detected: false,
+            mrz_qr_decode_accuracy: 0.0,
+            sla_accuracy_met: false,
             degraded_mode: degraded,
             status_note: None,
-            execution_plan,
+            execution_plan: vec!["metadata_review_only".into()],
             latency_ms,
             audit_checksum: chain.head().to_string(),
             created_at_ms: ts,
@@ -491,7 +594,7 @@ impl GlobalKycParserService {
         let (record, replayed) = self.repo.create_idempotent(FeatureStateRecord {
             id,
             tenant_id: tenant_id.to_string(),
-            idempotency_key: idempotency_key.to_string(),
+            idempotency_key: idem,
             request_fingerprint: request_digest,
             status,
             payload_json,
@@ -502,15 +605,10 @@ impl GlobalKycParserService {
             updated_at_ms: ts,
         })?;
 
-        if !replayed {
-            self.ledger
-                .record_usage(tenant_id, FEATURE_ID, &record.id, 1)?;
-        }
-
         self.otel.push(OtelEvent {
             feature_id: FEATURE_ID.to_string(),
             tenant_id: tenant_id.to_string(),
-            correlation_id: req.correlation_id.unwrap_or_else(|| record.id.clone()),
+            correlation_id: record.id.clone(),
             action: "kyc_parse_create".to_string(),
             latency_ms,
             degraded,
@@ -519,8 +617,12 @@ impl GlobalKycParserService {
 
         let mut out: GlobalKycParserResponse = serde_json::from_str(&record.payload_json)?;
         out.version = record.version;
-        out.status = record.status;
-        out.audit_checksum = record.audit_checksum;
+        sanitize(&mut out, &record.status);
+        out.audit_checksum = if out.id.is_empty() {
+            String::new()
+        } else {
+            record.audit_checksum
+        };
         out.updated_at_ms = record.updated_at_ms;
         Ok((out, replayed))
     }
@@ -532,8 +634,12 @@ impl GlobalKycParserService {
             .ok_or_else(|| KernelError::NotFound(format!("global kyc parse {id} not found")))?;
         let mut out: GlobalKycParserResponse = serde_json::from_str(&record.payload_json)?;
         out.version = record.version;
-        out.status = record.status;
-        out.audit_checksum = record.audit_checksum;
+        sanitize(&mut out, &record.status);
+        out.audit_checksum = if out.id.is_empty() {
+            String::new()
+        } else {
+            record.audit_checksum
+        };
         out.updated_at_ms = record.updated_at_ms;
         Ok(out)
     }
@@ -547,8 +653,12 @@ impl GlobalKycParserService {
                 let mut out: GlobalKycParserResponse =
                     serde_json::from_str(&rec.payload_json).ok()?;
                 out.version = rec.version;
-                out.status = rec.status;
-                out.audit_checksum = rec.audit_checksum;
+                sanitize(&mut out, &rec.status);
+                out.audit_checksum = if out.id.is_empty() {
+                    String::new()
+                } else {
+                    rec.audit_checksum
+                };
                 out.updated_at_ms = rec.updated_at_ms;
                 Some(out)
             })
@@ -565,71 +675,41 @@ impl GlobalKycParserService {
         let ts = now_ms();
         self.resilience.check_rate_limit(tenant_id, ts)?;
 
+        if self.fingerprint_key.is_none() {
+            return Err(KernelError::Validation(
+                "metadata secret unavailable".into(),
+            ));
+        }
         let mut current = self.get(tenant_id, id)?;
-
-        if let Some(glare) = req.glare_score {
-            validate_unit_score("glare_score", glare)?;
-            if glare > MAX_GLARE_SCORE {
-                return Err(KernelError::Validation(format!(
-                    "image quality rejected: glare_score {glare:.2} exceeds threshold {MAX_GLARE_SCORE:.2}"
-                )));
-            }
-            current.glare_score = glare;
-        }
-        if let Some(blur) = req.blur_score {
-            validate_unit_score("blur_score", blur)?;
-            if blur > MAX_BLUR_SCORE {
-                return Err(KernelError::Validation(format!(
-                    "image quality rejected: blur_score {blur:.2} exceeds threshold {MAX_BLUR_SCORE:.2}"
-                )));
-            }
-            current.blur_score = blur;
-        }
-        if let Some(tamper) = req.tamper_score {
-            validate_unit_score("tamper_score", tamper)?;
-            current.tamper_score = tamper;
-            current.tamper_detected = tamper >= MAX_TAMPER_SCORE;
-        }
-        if let Some(acc) = req.mrz_qr_decode_accuracy {
-            validate_unit_score("mrz_qr_decode_accuracy", acc)?;
-            current.mrz_qr_decode_accuracy = acc;
-            current.sla_accuracy_met = acc >= TARGET_MRZ_QR_ACCURACY;
-        }
-        if let Some(expiry) = req.expiry_date {
-            let trimmed = expiry.trim();
-            if trimmed.is_empty() {
-                current.expiry_date = None;
-                current.expiry_valid = true;
-            } else {
-                current.expiry_valid = is_expiry_valid(Some(trimmed), ts)?;
-                current.expiry_date = Some(trimmed.to_string());
-            }
-        }
-        if let Some(note) = req.status_note {
-            current.status_note = Some(note.trim().to_string()).filter(|s| !s.is_empty());
+        if current.id.is_empty() {
+            return Err(KernelError::Validation(
+                "historical identity record requires authorized migration".into(),
+            ));
         }
 
-        let degraded = self.resilience.is_tenant_degraded(tenant_id)
+        for (name, value) in [
+            ("glare", req.glare_score),
+            ("blur", req.blur_score),
+            ("tamper", req.tamper_score),
+            ("accuracy", req.mrz_qr_decode_accuracy),
+        ] {
+            if let Some(value) = value {
+                validate_unit_score(name, value)?;
+            }
+        }
+        if let Some(date) = req.expiry_date.as_deref().filter(|s| !s.is_empty()) {
+            parse_iso_ymd(date)?;
+        }
+        current.degraded_mode = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
-        current.degraded_mode = degraded;
-
-        current.status = if degraded {
-            "degraded_fallback".to_string()
-        } else if current.tamper_detected {
-            "tamper_flagged".to_string()
-        } else if !current.expiry_valid {
-            "expired_document".to_string()
-        } else if current.id_type == "passport_mrz"
-            && current.mrz_line_sha256.is_some()
-            && !current.mrz_checksum_valid
-        {
-            "mrz_checksum_failed".to_string()
+        current.status = if current.degraded_mode {
+            "metadata_degraded_review_required"
         } else {
-            "verified_kyc_parsed".to_string()
-        };
-
+            "metadata_review_required"
+        }
+        .into();
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, id, &current.audit_checksum);
-        chain.push("UPDATED", &current.status, "kyc_reverified");
+        chain.push("UPDATED", &current.status, "metadata_review_only");
         current.audit_checksum = chain.head().to_string();
         current.latency_ms = start.elapsed().as_millis() as u64;
         current.updated_at_ms = ts;
@@ -648,6 +728,11 @@ impl GlobalKycParserService {
     }
 
     pub fn delete(&self, tenant_id: &str, id: &str) -> Result<bool, KernelError> {
+        if self.fingerprint_key.is_none() {
+            return Err(KernelError::Validation(
+                "metadata secret unavailable".into(),
+            ));
+        }
         let ts = now_ms();
         self.resilience.check_rate_limit(tenant_id, ts)?;
         self.repo.soft_delete(tenant_id, id)?;
@@ -664,7 +749,8 @@ impl GlobalKycParserService {
             &resp.id,
             &resp.audit_checksum,
             resp.degraded_mode,
-            serde_json::to_value(resp).unwrap_or_default(),
+            serde_json::json!({"review_required": true, "kyc_approved": false,
+                "authenticity_verified": false, "metadata_only": true}),
         )
     }
 }
@@ -690,7 +776,7 @@ mod tests {
         let resilience = Arc::new(TenantResilienceController::new(20.0, 20.0));
         let otel = Arc::new(OtelRingBuffer::new(OTEL_RING_CAPACITY));
         let svc =
-            GlobalKycParserService::new(repo, Arc::clone(&ledger), Arc::clone(&resilience), otel);
+            GlobalKycParserService::new_with_key(repo, Arc::clone(&resilience), otel, [7; 32]);
         (dir, svc, ledger, resilience)
     }
 
@@ -703,7 +789,7 @@ mod tests {
             raw_id_number: "L898902C3".into(),
             mrz_line: Some(VALID_TD3_LINE2.into()),
             holder_name_initial: Some("A.K.".into()),
-            expiry_date: Some("2032-12-31".into()),
+            expiry_date: Some("2012-04-15".into()),
             glare_score: 0.12,
             blur_score: 0.08,
             tamper_score: 0.05,
@@ -726,21 +812,21 @@ mod tests {
     }
 
     #[test]
-    fn passport_parse_with_valid_mrz_succeeds_and_redacts_pii() {
+    fn supplied_mrz_checksum_is_not_identity_approval() {
         let (dir, svc, ledger, _) = make_service();
         let (resp, replayed) = svc.create("t1", "idem-p1", valid_passport_req()).unwrap();
         assert!(!replayed);
         assert_eq!(resp.feature_id, FEATURE_ID);
-        assert_eq!(resp.status, "verified_kyc_parsed");
+        assert_eq!(resp.status, "metadata_review_required");
         assert!(resp.mrz_checksum_valid);
-        assert!(resp.pii_redacted_in_transit);
-        assert!(resp.expiry_valid);
+        assert!(!resp.pii_redacted_in_transit);
+        assert!(!resp.expiry_valid);
         assert!(!resp.tamper_detected);
-        assert!(resp.sla_accuracy_met);
-        assert_eq!(resp.redacted_id_preview, "*****02C3");
-        assert_eq!(resp.id_number_sha256.len(), 64);
-        assert!(resp.mrz_line_sha256.is_some());
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert!(!resp.sla_accuracy_met);
+        assert_eq!(resp.redacted_id_preview, "[redacted]");
+        assert!(resp.id_number_sha256.is_empty());
+        assert!(resp.mrz_line_sha256.is_none());
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
 
         let serialized_resp = serde_json::to_string(&resp).unwrap();
         assert!(!serialized_resp.contains("L898902C3"));
@@ -752,10 +838,10 @@ mod tests {
     }
 
     #[test]
-    fn aadhaar_and_pan_instant_pii_redaction_drops_raw_numbers_from_wal() {
+    fn metadata_drops_synthetic_id_numbers_from_wal() {
         let (dir, svc, _, _) = make_service();
 
-        let raw_aadhaar = "2345 6789 9012";
+        let raw_aadhaar = "0000 0000 0000";
         let aadhaar_req = GlobalKycParserRequest {
             id: None,
             document_id: "aadhaar-front.jpg".into(),
@@ -773,7 +859,7 @@ mod tests {
             correlation_id: None,
         };
         let (aadhaar_resp, _) = svc.create("t1", "idem-aadhaar", aadhaar_req).unwrap();
-        assert_eq!(aadhaar_resp.redacted_id_preview, "XXXX-XXXX-9012");
+        assert_eq!(aadhaar_resp.redacted_id_preview, "[redacted]");
 
         let raw_pan = "ABCDE1234F";
         let pan_req = GlobalKycParserRequest {
@@ -793,10 +879,10 @@ mod tests {
             correlation_id: None,
         };
         let (pan_resp, _) = svc.create("t1", "idem-pan", pan_req).unwrap();
-        assert_eq!(pan_resp.redacted_id_preview, "XXXXXX234F");
+        assert_eq!(pan_resp.redacted_id_preview, "[redacted]");
 
         let wal_bytes = fs::read_to_string(dir.path().join("f58.wal")).unwrap();
-        assert!(!wal_bytes.contains("234567899012"));
+        assert!(!wal_bytes.contains("000000000000"));
         assert!(!wal_bytes.contains(raw_aadhaar));
         assert!(!wal_bytes.contains(raw_pan));
     }
@@ -841,26 +927,26 @@ mod tests {
     }
 
     #[test]
-    fn flags_tamper_detection_expired_document_and_bad_mrz_checksum() {
+    fn caller_tamper_expiry_scores_do_not_certify_identity() {
         let (_dir, svc, _, _) = make_service();
 
         let mut tampered = valid_passport_req();
         tampered.tamper_score = 0.72;
         let (t_resp, _) = svc.create("t1", "idem-tamper", tampered).unwrap();
-        assert!(t_resp.tamper_detected);
-        assert_eq!(t_resp.status, "tamper_flagged");
+        assert!(!t_resp.tamper_detected);
+        assert_eq!(t_resp.status, "metadata_review_required");
 
         let mut expired = valid_passport_req();
         expired.expiry_date = Some("2020-01-01".into());
         let (e_resp, _) = svc.create("t1", "idem-exp", expired).unwrap();
         assert!(!e_resp.expiry_valid);
-        assert_eq!(e_resp.status, "expired_document");
+        assert_eq!(e_resp.status, "metadata_review_required");
 
         let mut bad_mrz = valid_passport_req();
         bad_mrz.mrz_line = Some("L898902C39UTO7408122F1204159ZE184226B<<<<<10".into());
         let (m_resp, _) = svc.create("t1", "idem-mrz-bad", bad_mrz).unwrap();
         assert!(!m_resp.mrz_checksum_valid);
-        assert_eq!(m_resp.status, "mrz_checksum_failed");
+        assert_eq!(m_resp.status, "metadata_review_required");
     }
 
     #[test]
@@ -871,7 +957,7 @@ mod tests {
         assert!(!r1);
         assert!(r2);
         assert_eq!(a.id, b.id);
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
 
         let mut mod_req = valid_passport_req();
         mod_req.document_id = "passport-scan-002.pdf".into();
@@ -902,9 +988,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(updated.version, 2);
-        assert!(updated.tamper_detected);
+        assert!(!updated.tamper_detected);
         assert!(!updated.sla_accuracy_met);
-        assert_eq!(updated.status, "tamper_flagged");
+        assert_eq!(updated.status, "metadata_review_required");
 
         let stale = svc.update(
             "t1",
@@ -928,7 +1014,7 @@ mod tests {
         let (t1_entry, _) = svc.create("t1", "idem-t1", valid_passport_req()).unwrap();
         let (t2_entry, _) = svc.create("t2", "idem-t2", valid_passport_req()).unwrap();
         assert_ne!(t1_entry.id, t2_entry.id);
-        assert_ne!(t1_entry.id_number_sha256, t2_entry.id_number_sha256);
+        assert_ne!(t1_entry.document_id, t2_entry.document_id);
         assert!(matches!(
             svc.get("t2", &t1_entry.id),
             Err(KernelError::NotFound(_))
@@ -943,7 +1029,76 @@ mod tests {
         resilience.set_tenant_degraded("t1", true);
         let (resp, _) = svc.create("t1", "i-deg", valid_passport_req()).unwrap();
         assert!(resp.degraded_mode);
-        assert_eq!(resp.status, "degraded_fallback");
+        assert_eq!(resp.status, "metadata_degraded_review_required");
+    }
+
+    #[test]
+    fn strict_td3_grammar_and_calendar_fail_closed() {
+        assert!(!verify_icao_9303_mrz_line("A0"));
+        assert!(!verify_icao_9303_mrz_line(&"é".repeat(22)));
+        assert!(!verify_icao_9303_mrz_line(
+            &VALID_TD3_LINE2.to_ascii_lowercase()
+        ));
+        assert!(parse_iso_ymd("2024-02-29").is_ok());
+        assert!(parse_iso_ymd("2023-02-29").is_err());
+        assert!(parse_iso_ymd("２０２６-01-01").is_err());
+        assert!(parse_iso_ymd("2024-04-31").is_err());
+        assert!(!is_expiry_valid(None, now_ms()).unwrap());
+        let upper = "P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<";
+        let review = td3_review(upper, VALID_TD3_LINE2, now_ms());
+        assert_eq!(review["td3_grammar_and_checksums_match"], true);
+        assert_eq!(review["kyc_approved"], false);
+        assert_ne!(review["expiry_review"], "not_expired_by_window");
+        assert_eq!(
+            td3_review("bad", VALID_TD3_LINE2, now_ms())["td3_grammar_and_checksums_match"],
+            false
+        );
+    }
+
+    #[test]
+    fn metadata_projections_do_not_store_free_text_or_raw_id_hashes() {
+        let (dir, svc, _, _) = make_service();
+        let mut req = valid_passport_req();
+        req.id = Some("PRIVATE-ID-CANARY".into());
+        req.document_id = "PRIVATE-DOCUMENT-CANARY".into();
+        req.holder_name_initial = Some("PRIVATE-HOLDER-CANARY".into());
+        req.correlation_id = Some("PRIVATE-CORRELATION-CANARY".into());
+        let (resp, _) = svc.create("t1", "PRIVATE-IDEMPOTENCY-CANARY", req).unwrap();
+        let event = serde_json::to_string(&svc.build_cloudevent(&resp)).unwrap();
+        let wal = fs::read_to_string(dir.path().join("f58.wal")).unwrap();
+        assert!(!event.contains("PRIVATE-"));
+        assert!(!wal.contains("PRIVATE-"));
+        assert!(resp.id_number_sha256.is_empty());
+        assert!(resp.mrz_line_sha256.is_none());
+        assert!(resp.holder_name_initial.is_none());
+    }
+
+    #[test]
+    fn stable_operator_secret_required_and_replays_after_reopen() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("stable.wal");
+        let ledger = Arc::new(WalUsageLedger::open(dir.path().join("ledger.wal"), 100).unwrap());
+        let resilience = Arc::new(TenantResilienceController::new(20.0, 20.0));
+        let otel = Arc::new(OtelRingBuffer::new(OTEL_RING_CAPACITY));
+        let repo = Arc::new(WalEntityRepository::open(&path).unwrap());
+        let no_key =
+            GlobalKycParserService::new(repo.clone(), ledger, resilience.clone(), otel.clone());
+        assert!(no_key.create("t1", "idem", valid_passport_req()).is_err());
+        let svc =
+            GlobalKycParserService::new_with_key(repo, resilience.clone(), otel.clone(), [7; 32]);
+        let (first, replay) = svc.create("t1", "idem", valid_passport_req()).unwrap();
+        assert!(!replay);
+        drop(svc);
+        drop(no_key);
+        let reopened = GlobalKycParserService::new_with_key(
+            Arc::new(WalEntityRepository::open(path).unwrap()),
+            resilience,
+            otel,
+            [7; 32],
+        );
+        let (second, replay) = reopened.create("t1", "idem", valid_passport_req()).unwrap();
+        assert!(replay);
+        assert_eq!(first.id, second.id);
     }
 
     #[test]
@@ -991,6 +1146,6 @@ mod tests {
             svc.get("t1", &created.id),
             Err(KernelError::NotFound(_))
         ));
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
     }
 }

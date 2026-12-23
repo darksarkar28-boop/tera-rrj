@@ -4,17 +4,19 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/darksarkar28-boop/tera-rrj"
-description = "Feature R34-F58: Global ID, Passport, Aadhaar & KYC Document Parser (ICAO 9303 MRZ check-digit verification, Aadhaar/PAN instant PII redaction, glare/blur rejection, tamper & R38 expiry verification)"
+description = "Feature R34-F58: Global ID, Passport, Aadhaar & KYC Document Parser (local MRZ and opaque QR review, minimized metadata)"
 
 [dependencies]
 blake3 = "1"
 hex = "0.4"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
-sha2 = "0.10"
+zeroize = "1"
+rqrr = { version = "0.10", default-features = false }
 tera-rrj-kernel = { path = "../../core/kernel" }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+qrcode = { version = "0.14", default-features = false }
 
 [workspace]
