@@ -1,0 +1,1 @@
+{"name":"tera-rrj-hitl-review-ui","version":"0.1.0","private":true,"type":"module","scripts":{"build":"esbuild app.jsx --bundle --minify --define:process.env.NODE_ENV='\"production\"' --outfile=dist/app.js","test":"playwright test"},"dependencies":{"react":"19.3.1","react-dom":"19.3.1"},"devDependencies":{"esbuild":"0.28.2","@playwright/test":"1.66.1"}}

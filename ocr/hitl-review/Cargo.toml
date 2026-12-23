@@ -6,7 +6,19 @@ license = "Apache-2.0"
 repository = "https://github.com/darksarkar28-boop/tera-rrj"
 description = "Feature R34-F54: Human-in-the-Loop (HITL) Low-Confidence Review UI (R01 bbox crop + keyboard verify, auto-sorted lowest confidence first, R38 active-learning correction logs, R22 audit trail, ERP posting gate)"
 
+[features]
+serve = ["dep:axum", "dep:tokio", "dep:image"]
+
+[[bin]]
+name = "review-server"
+path = "src/bin/review-server.rs"
+required-features = ["serve"]
+
 [dependencies]
+tera-rrj-auth = { path = "../../core/auth" }
+axum = { version = "0.8", optional = true }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 blake3 = "1"
 hex = "0.4"
 serde = { version = "1.0.228", features = ["derive"] }
