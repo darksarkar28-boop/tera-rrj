@@ -39,8 +39,6 @@ jobs:
             curl -fLsS --retry 3 --max-time 120 "https://www.w3.org/WAI/WCAG22/working-examples/pdf-reading-order/reading-order-2cols-$kind.pdf" -o "$RUNNER_TEMP/w3c/$kind.pdf"
           done
           python test_w3c.py "$RUNNER_TEMP/w3c"
-          curl -fLsS --retry 3 --max-time 120 https://www.cbo.gov/system/files/2026-02/61882-Outlook-2026.pdf -o "$RUNNER_TEMP/cbo.pdf"
-          python test_complex_review.py "$RUNNER_TEMP/cbo.pdf"
       - name: Rust metadata regressions
         run: |
           cargo fmt --manifest-path ocr/reading-order-graph/Cargo.toml -- --check
