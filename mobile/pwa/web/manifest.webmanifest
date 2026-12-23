@@ -1,0 +1,11 @@
+{
+  "id": "./",
+  "name": "Offline review sample",
+  "short_name": "Offline review",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f3f6fa",
+  "theme_color": "#243854",
+  "icons": [{"src":"./icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any"}]
+}

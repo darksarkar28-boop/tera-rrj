@@ -1,0 +1,29 @@
+name: tera-rrj F34 offline browser
+
+on:
+  pull_request:
+    paths:
+      - 'mobile/pwa/**'
+      - '.github/workflows/tera-rrj-f34-pwa.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  offline-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install browser test tools
+        run: |
+          python -m pip install playwright==1.57.0
+          python -m playwright install --with-deps chromium
+      - name: Verify offline reload and persisted review
+        run: python mobile/pwa/smoke_browser.py
