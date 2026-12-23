@@ -1,8 +1,7 @@
 //! Feature `R34-F61`: MCP Server for Agentic Document Parsing & Extract (`ocr/agentic-mcp-parser`).
 //!
-//! Exposes allowlisted MCP tools (`parse_doc`, `extract_schema`) over `r22://` and `doc://`
-//! document URIs with R38 firewall fail-closed enforcement, zero-retention mode, bounded
-//! pagination for large PDFs (`1 <= page_size <= 50`), and cryptographic provenance tracking.
+//! Legacy metadata planner. Actual local MCP tool dispatch is in mcp_stdio.py.
+//! Caller-supplied URI, firewall and retention flags are not authorization or execution evidence.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -119,22 +118,6 @@ fn compute_pagination(
     }
 }
 
-fn compute_provenance_digest(
-    tenant_id: &str,
-    document_uri: &str,
-    tool_name: &str,
-    total_pages: u32,
-    page_cursor: u32,
-    page_size: u32,
-    schema_id: Option<&str>,
-) -> String {
-    let schema = schema_id.unwrap_or("");
-    let material = format!(
-        "{FEATURE_ID}|{tenant_id}|{document_uri}|{tool_name}|{total_pages}|{page_cursor}|{page_size}|{schema}"
-    );
-    blake3_hex(material.as_bytes())
-}
-
 pub fn validate_request(req: &AgenticMcpParseRequest) -> Result<(), KernelError> {
     if !ALLOWED_TOOLS.contains(&req.tool_name.as_str()) {
         return Err(KernelError::Validation(format!(
@@ -196,9 +179,24 @@ fn validate_pagination(
     Ok(())
 }
 
+fn redact_legacy(resp: &mut AgenticMcpParseResponse) {
+    resp.document_uri.clear();
+    resp.schema_id = None;
+    resp.firewall_passed = false;
+    resp.zero_retention_mode = false;
+    resp.provenance_sha256.clear();
+    resp.adoption_sla_met = false;
+    resp.execution_plan = vec!["metadata_only_not_dispatched".into()];
+    resp.status = if resp.degraded_mode {
+        "degraded_cached_metadata_fallback".into()
+    } else {
+        "metadata_only_not_dispatched".into()
+    };
+}
+
 pub struct AgenticMcpParserService {
     repo: Arc<WalEntityRepository>,
-    ledger: Arc<WalUsageLedger>,
+    _ledger: Arc<WalUsageLedger>,
     resilience: Arc<TenantResilienceController>,
     otel: Arc<OtelRingBuffer>,
 }
@@ -206,13 +204,13 @@ pub struct AgenticMcpParserService {
 impl AgenticMcpParserService {
     pub fn new(
         repo: Arc<WalEntityRepository>,
-        ledger: Arc<WalUsageLedger>,
+        _ledger: Arc<WalUsageLedger>,
         resilience: Arc<TenantResilienceController>,
         otel: Arc<OtelRingBuffer>,
     ) -> Self {
         Self {
             repo,
-            ledger,
+            _ledger,
             resilience,
             otel,
         }
@@ -229,52 +227,29 @@ impl AgenticMcpParserService {
         self.resilience.check_rate_limit(tenant_id, ts)?;
         validate_request(&req)?;
 
-        let execution_plan = if let Some(dag) = &req.dag {
-            compile_bounded_dag(dag)?.execution_order
-        } else {
-            vec![
-                "r38_mcp_firewall_guard".into(),
-                "uri_scheme_and_pagination_check".into(),
-                format!("mcp_{}_dispatch", req.tool_name),
-            ]
-        };
+        if let Some(dag) = &req.dag {
+            compile_bounded_dag(dag)?;
+        }
+        let execution_plan = vec!["metadata_only_not_dispatched".into()];
 
-        let request_digest = blake3_hex(&serde_json::to_vec(&req).unwrap_or_default());
-        let id = req
-            .id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                format!(
-                    "f61-{}",
-                    &blake3_hex(format!("{tenant_id}:{request_digest}").as_bytes())[..12]
-                )
-            });
+        let request_digest = blake3_hex(&serde_json::to_vec(&(tenant_id, idempotency_key, &req))?);
+        let id = format!(
+            "f61-{}",
+            blake3_hex(&serde_json::to_vec(&(tenant_id, idempotency_key))?)
+        );
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
         let status = if degraded {
             "degraded_cached_metadata_fallback".to_string()
         } else {
-            "mcp_parsed_page".to_string()
+            "metadata_only_not_dispatched".to_string()
         };
 
         let (next_cursor, has_more, chunk_count) =
             compute_pagination(req.total_pages, req.page_cursor, req.page_size);
-        let provenance_sha256 = compute_provenance_digest(
-            tenant_id,
-            req.document_uri.trim(),
-            &req.tool_name,
-            req.total_pages,
-            req.page_cursor,
-            req.page_size,
-            req.schema_id.as_deref(),
-        );
-        let adoption_sla_met = req.firewall_passed && req.zero_retention_mode && !degraded;
-
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, &id, idempotency_key);
-        chain.push("FIREWALL_VERIFIED", &status, &req.tool_name);
-        chain.push(&status, "PROVENANCE_SEALED", &provenance_sha256[..16]);
+        chain.push("METADATA_ONLY", &status, &req.tool_name);
 
         let latency_ms = start.elapsed().as_millis() as u64;
         let response = AgenticMcpParseResponse {
@@ -283,7 +258,7 @@ impl AgenticMcpParserService {
             feature_id: FEATURE_ID.to_string(),
             version: 1,
             status: status.clone(),
-            document_uri: req.document_uri.trim().to_string(),
+            document_uri: String::new(),
             tool_name: req.tool_name,
             total_pages: req.total_pages,
             page_cursor: req.page_cursor,
@@ -291,11 +266,11 @@ impl AgenticMcpParserService {
             next_cursor,
             has_more,
             chunk_count,
-            schema_id: req.schema_id,
-            firewall_passed: req.firewall_passed,
-            zero_retention_mode: req.zero_retention_mode,
-            provenance_sha256,
-            adoption_sla_met,
+            schema_id: None,
+            firewall_passed: false,
+            zero_retention_mode: false,
+            provenance_sha256: String::new(),
+            adoption_sla_met: false,
             degraded_mode: degraded,
             execution_plan,
             latency_ms,
@@ -319,16 +294,11 @@ impl AgenticMcpParserService {
             updated_at_ms: ts,
         })?;
 
-        if !replayed {
-            self.ledger
-                .record_usage(tenant_id, FEATURE_ID, &record.id, 1)?;
-        }
-
         self.otel.push(OtelEvent {
             feature_id: FEATURE_ID.to_string(),
             tenant_id: tenant_id.to_string(),
-            correlation_id: req.correlation_id.unwrap_or_else(|| record.id.clone()),
-            action: "mcp_parse".to_string(),
+            correlation_id: record.id.clone(),
+            action: "mcp_metadata_plan".to_string(),
             latency_ms,
             degraded,
             timestamp_ms: ts,
@@ -336,7 +306,7 @@ impl AgenticMcpParserService {
 
         let mut out: AgenticMcpParseResponse = serde_json::from_str(&record.payload_json)?;
         out.version = record.version;
-        out.status = record.status;
+        redact_legacy(&mut out);
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
         Ok((out, replayed))
@@ -349,7 +319,7 @@ impl AgenticMcpParserService {
             .ok_or_else(|| KernelError::NotFound(format!("mcp parse record {id} not found")))?;
         let mut out: AgenticMcpParseResponse = serde_json::from_str(&record.payload_json)?;
         out.version = record.version;
-        out.status = record.status;
+        redact_legacy(&mut out);
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
         Ok(out)
@@ -364,7 +334,7 @@ impl AgenticMcpParserService {
                 let mut out: AgenticMcpParseResponse =
                     serde_json::from_str(&rec.payload_json).ok()?;
                 out.version = rec.version;
-                out.status = rec.status;
+                redact_legacy(&mut out);
                 out.audit_checksum = rec.audit_checksum;
                 out.updated_at_ms = rec.updated_at_ms;
                 Some(out)
@@ -393,7 +363,7 @@ impl AgenticMcpParserService {
                     "schema_id must not be blank when provided".into(),
                 ));
             }
-            current.schema_id = Some(schema_id);
+            current.schema_id = None;
         }
 
         current.page_cursor = new_cursor;
@@ -403,25 +373,14 @@ impl AgenticMcpParserService {
         current.next_cursor = next_cursor;
         current.has_more = has_more;
         current.chunk_count = chunk_count;
-        current.provenance_sha256 = compute_provenance_digest(
-            tenant_id,
-            &current.document_uri,
-            &current.tool_name,
-            current.total_pages,
-            current.page_cursor,
-            current.page_size,
-            current.schema_id.as_deref(),
-        );
-
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
         current.degraded_mode = degraded;
-        current.adoption_sla_met =
-            current.firewall_passed && current.zero_retention_mode && !degraded;
+        redact_legacy(&mut current);
         current.status = if degraded {
             "degraded_cached_metadata_fallback".to_string()
         } else {
-            "mcp_parsed_page".to_string()
+            "metadata_only_not_dispatched".to_string()
         };
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, id, &current.audit_checksum);
@@ -460,7 +419,7 @@ impl AgenticMcpParserService {
             &resp.id,
             &resp.audit_checksum,
             resp.degraded_mode,
-            serde_json::to_value(resp).unwrap_or_default(),
+            serde_json::json!({"feature_id": FEATURE_ID, "status": "metadata_only_not_dispatched", "version": resp.version}),
         )
     }
 }
@@ -509,17 +468,38 @@ mod tests {
         let (resp, replayed) = svc.create("t1", "idem-1", valid_req()).unwrap();
         assert!(!replayed);
         assert_eq!(resp.feature_id, FEATURE_ID);
-        assert_eq!(resp.status, "mcp_parsed_page");
+        assert_eq!(resp.status, "metadata_only_not_dispatched");
         assert_eq!(resp.chunk_count, 5);
         assert_eq!(resp.next_cursor, Some(10));
         assert!(resp.has_more);
-        assert!(resp.adoption_sla_met);
-        assert_eq!(resp.provenance_sha256.len(), 64);
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert!(!resp.adoption_sla_met);
+        assert!(!resp.firewall_passed);
+        assert!(resp.document_uri.is_empty());
+        assert!(resp.provenance_sha256.is_empty());
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
 
         let fetched = svc.get("t1", &resp.id).unwrap();
         assert_eq!(fetched.id, resp.id);
         assert_eq!(svc.list("t1").len(), 1);
+    }
+
+    #[test]
+    fn metadata_does_not_publish_document_identifiers_or_bill() {
+        let (_dir, svc, ledger, _) = make_service();
+        let mut req = valid_req();
+        req.id = Some("private-request-name".into());
+        req.schema_id = Some("private-schema".into());
+        let (resp, _) = svc.create("t1", "idem-safe", req).unwrap();
+        let record = svc.repo.get_for_tenant("t1", &resp.id).unwrap();
+        assert!(!record.payload_json.contains("annual-report"));
+        assert!(!record.payload_json.contains("private-request-name"));
+        assert!(!record.payload_json.contains("private-schema"));
+        let event = serde_json::to_string(&svc.build_cloudevent(&resp)).unwrap();
+        assert!(!event.contains("annual-report"));
+        assert!(!event.contains("private-schema"));
+        assert!(!resp.zero_retention_mode);
+        assert!(!resp.adoption_sla_met);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
     }
 
     #[test]
@@ -537,7 +517,7 @@ mod tests {
         assert_eq!(resp.chunk_count, 3);
         assert_eq!(resp.next_cursor, None);
         assert!(!resp.has_more);
-        assert_eq!(resp.schema_id.as_deref(), Some("invoice_v2"));
+        assert_eq!(resp.schema_id, None);
     }
 
     #[test]
@@ -626,7 +606,7 @@ mod tests {
         assert!(!r1);
         assert!(r2);
         assert_eq!(a.id, b.id);
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
 
         let mut mod_req = valid_req();
         mod_req.page_size = 20;
@@ -748,6 +728,6 @@ mod tests {
             ),
             Err(KernelError::NotFound(_))
         ));
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
     }
 }

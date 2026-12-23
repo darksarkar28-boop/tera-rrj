@@ -1,0 +1,32 @@
+name: R34-F61 MCP document tools
+on:
+  pull_request:
+    paths:
+      - 'ocr/agentic-mcp-parser/**'
+      - 'scripts/ci/test_r34_f61_contract.py'
+      - '.github/workflows/r34-f61-mcp-stdio.yml'
+  push:
+    branches: [feat/r34-f61-agentic-mcp-parser]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mcp-stdio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Poppler
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends poppler-utils
+      - name: Test actual MCP subprocess and PDF parsing
+        run: python3 -m unittest discover -s ocr/agentic-mcp-parser -p test_mcp_stdio.py -v
+      - name: Rust metadata contract
+        run: |
+          cargo fmt --manifest-path ocr/agentic-mcp-parser/Cargo.toml -- --check
+          cargo clippy --manifest-path ocr/agentic-mcp-parser/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path ocr/agentic-mcp-parser/Cargo.toml --locked
+          python3 scripts/ci/test_r34_f61_contract.py
