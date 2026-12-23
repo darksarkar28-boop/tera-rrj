@@ -1,9 +1,9 @@
 //! Feature `R34-F56`: Multi-Document Packet Boundary & Doc-Type Classifier (`ocr/packet-splitter`).
 //!
-//! ONNX page-embedding boundary classifier emitting deterministic `split_indices`
+//! Metadata-only grouping over supplied page embeddings, emitting deterministic `split_indices`
 //! (`start_page..=end_page` ranges) and zero-PII doc-type tags, with a 2-page context window
-//! for single-page exhibit handling, R38 edge-case escalation when embedding confidence falls
-//! below threshold, and `>97%` boundary split F1 SLA tracking.
+//! for single-page exhibit handling and review proposals when supplied confidence is low.
+//! No model execution, real R38 dispatch or independent F1 evidence occurs here.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -84,7 +84,7 @@ pub struct PacketSplitterRequest {
 }
 
 fn default_model_id() -> String {
-    "onnx-page-embed-boundary-v1".to_string()
+    "external-embedding-metadata-v1".to_string()
 }
 
 fn default_two_page_window() -> bool {
@@ -202,14 +202,12 @@ pub fn validate_zero_pii_tag(tag: &str) -> Result<String, KernelError> {
         || lower.starts_with("email:")
         || lower.starts_with("phone:")
     {
-        return Err(KernelError::Validation(format!(
-            "tag rejected by zero-PII policy: {trimmed}"
-        )));
+        return Err(KernelError::Validation(
+            "tag rejected by zero-PII policy".into(),
+        ));
     }
     if !ALLOWED_DOC_TYPES.contains(&lower.as_str()) {
-        return Err(KernelError::Validation(format!(
-            "unsupported doc-type tag: {trimmed}"
-        )));
+        return Err(KernelError::Validation("unsupported doc-type tag".into()));
     }
     Ok(lower)
 }
@@ -244,9 +242,9 @@ pub fn validate_request(req: &PacketSplitterRequest) -> Result<(), KernelError> 
     if req.model_id.trim().is_empty() {
         return Err(KernelError::Validation("model_id is required".into()));
     }
-    if req.pages.is_empty() {
+    if req.pages.is_empty() || req.pages.len() > 300 {
         return Err(KernelError::Validation(
-            "pages must contain at least one page".into(),
+            "pages must contain 1 to 300 pages".into(),
         ));
     }
     if !req.escalation_threshold.is_finite() || !(0.0..=1.0).contains(&req.escalation_threshold) {
@@ -267,12 +265,20 @@ pub fn validate_request(req: &PacketSplitterRequest) -> Result<(), KernelError> 
         ));
     }
     let expected_dim = req.pages[0].embedding.len();
-    if expected_dim == 0 {
+    if expected_dim == 0 || expected_dim > 4096 {
         return Err(KernelError::Validation(
-            "page embeddings must be non-empty".into(),
+            "page embeddings must contain 1 to 4096 elements".into(),
         ));
     }
-    for page in &req.pages {
+    for (index, page) in req.pages.iter().enumerate() {
+        if page.page_index as usize != index + 1 {
+            return Err(KernelError::Validation(
+                "page indices must be contiguous and start at one".into(),
+            ));
+        }
+        if page.embedding.iter().all(|v| *v == 0.0) {
+            return Err(KernelError::Validation("zero-norm page embedding".into()));
+        }
         if page.embedding.len() != expected_dim {
             return Err(KernelError::Validation(
                 "all page embeddings must share the same dimension".into(),
@@ -298,7 +304,7 @@ pub fn validate_request(req: &PacketSplitterRequest) -> Result<(), KernelError> 
     Ok(())
 }
 
-/// Deterministic ONNX page-embedding boundary classifier with optional 2-page context window
+/// Deterministic grouping over supplied page embeddings with optional 2-page context window
 /// to classify single-page exhibits without introducing spurious parent-document splits.
 #[must_use]
 pub fn classify_and_split(
@@ -308,6 +314,9 @@ pub fn classify_and_split(
     boundary_similarity_threshold: f64,
     degraded_mode: bool,
 ) -> (Vec<PacketSplitSegment>, Vec<u32>, Vec<String>) {
+    if pages.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
     let mut escalations = Vec::new();
     let mut tag_set = BTreeSet::new();
 
@@ -417,9 +426,17 @@ pub fn classify_and_split(
     (segments, escalations, tag_set.into_iter().collect())
 }
 
+fn metadata_status(status: &str) -> &str {
+    match status {
+        "classified_split_ready" => "metadata_only_split_proposal",
+        "escalated_r38_review" => "metadata_only_review_requested",
+        "degraded_rule_fallback" => "metadata_only_degraded_fallback",
+        other => other,
+    }
+}
+
 pub struct PacketSplitterService {
     repo: Arc<WalEntityRepository>,
-    ledger: Arc<WalUsageLedger>,
     resilience: Arc<TenantResilienceController>,
     otel: Arc<OtelRingBuffer>,
 }
@@ -427,13 +444,12 @@ pub struct PacketSplitterService {
 impl PacketSplitterService {
     pub fn new(
         repo: Arc<WalEntityRepository>,
-        ledger: Arc<WalUsageLedger>,
+        _ledger: Arc<WalUsageLedger>,
         resilience: Arc<TenantResilienceController>,
         otel: Arc<OtelRingBuffer>,
     ) -> Self {
         Self {
             repo,
-            ledger,
             resilience,
             otel,
         }
@@ -454,23 +470,22 @@ impl PacketSplitterService {
             compile_bounded_dag(dag)?.execution_order
         } else {
             vec![
-                "onnx_page_embedding_extract".into(),
+                "external_embedding_metadata_only".into(),
                 "two_page_context_boundary_score".into(),
                 "zero_pii_tag_verify_and_emit".into(),
             ]
         };
 
         let request_digest = blake3_hex(&serde_json::to_vec(&req).unwrap_or_default());
-        let id = req
+        let key = req
             .id
-            .clone()
+            .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                format!(
-                    "f56-{}",
-                    &blake3_hex(format!("{tenant_id}:{request_digest}").as_bytes())[..12]
-                )
-            });
+            .unwrap_or(&request_digest);
+        let id = format!(
+            "f56-{}",
+            blake3_hex(&serde_json::to_vec(&(tenant_id, key))?)
+        );
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
@@ -490,26 +505,26 @@ impl PacketSplitterService {
         let zero_pii_tags: Vec<String> = merged_tags.into_iter().collect();
 
         let status = if degraded {
-            "degraded_rule_fallback".to_string()
+            "metadata_only_degraded_fallback".to_string()
         } else if !edge_case_escalations.is_empty() {
-            "escalated_r38_review".to_string()
+            "metadata_only_review_requested".to_string()
         } else {
-            "classified_split_ready".to_string()
+            "metadata_only_split_proposal".to_string()
         };
 
-        let boundary_split_f1_sla_met = req.boundary_split_f1 >= TARGET_BOUNDARY_SPLIT_F1;
+        let boundary_split_f1_sla_met = false;
         let page_count = req.pages.len() as u32;
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, &id, idempotency_key);
-        chain.push("EMBEDDED", &status, &format!("pages={page_count}"));
+        chain.push("METADATA_RECEIVED", &status, &format!("pages={page_count}"));
         chain.push(
             &status,
             if edge_case_escalations.is_empty() {
-                "SPLITS_EMITTED"
+                "PROPOSAL_EMITTED"
             } else {
-                "ESCALATED_R38"
+                "REVIEW_REQUESTED_NOT_DISPATCHED"
             },
-            "zero_pii_tags_verified",
+            "closed_taxonomy_only",
         );
 
         let latency_ms = start.elapsed().as_millis() as u64;
@@ -528,9 +543,9 @@ impl PacketSplitterService {
             escalation_threshold: req.escalation_threshold,
             boundary_similarity_threshold: req.boundary_similarity_threshold,
             edge_case_escalations,
-            boundary_split_f1: req.boundary_split_f1,
+            boundary_split_f1: 0.0,
             boundary_split_f1_sla_met,
-            zero_pii_verified: true,
+            zero_pii_verified: false,
             degraded_mode: degraded,
             execution_plan,
             latency_ms,
@@ -554,11 +569,6 @@ impl PacketSplitterService {
             updated_at_ms: ts,
         })?;
 
-        if !replayed {
-            self.ledger
-                .record_usage(tenant_id, FEATURE_ID, &record.id, u64::from(page_count))?;
-        }
-
         self.otel.push(OtelEvent {
             feature_id: FEATURE_ID.to_string(),
             tenant_id: tenant_id.to_string(),
@@ -566,7 +576,7 @@ impl PacketSplitterService {
             action: if degraded {
                 "packet_split_degraded".to_string()
             } else {
-                "packet_split_classified".to_string()
+                "packet_split_metadata_only".to_string()
             },
             latency_ms,
             degraded,
@@ -574,8 +584,11 @@ impl PacketSplitterService {
         });
 
         let mut out: PacketSplitterResponse = serde_json::from_str(&record.payload_json)?;
+        out.boundary_split_f1 = 0.0;
+        out.boundary_split_f1_sla_met = false;
+        out.zero_pii_verified = false;
         out.version = record.version;
-        out.status = record.status;
+        out.status = metadata_status(&record.status).into();
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
         Ok((out, replayed))
@@ -587,8 +600,11 @@ impl PacketSplitterService {
             .get_for_tenant(tenant_id, id)
             .ok_or_else(|| KernelError::NotFound(format!("packet split {id} not found")))?;
         let mut out: PacketSplitterResponse = serde_json::from_str(&record.payload_json)?;
+        out.boundary_split_f1 = 0.0;
+        out.boundary_split_f1_sla_met = false;
+        out.zero_pii_verified = false;
         out.version = record.version;
-        out.status = record.status;
+        out.status = metadata_status(&record.status).into();
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
         Ok(out)
@@ -602,8 +618,11 @@ impl PacketSplitterService {
             .filter_map(|rec| {
                 let mut out: PacketSplitterResponse =
                     serde_json::from_str(&rec.payload_json).ok()?;
+                out.boundary_split_f1 = 0.0;
+                out.boundary_split_f1_sla_met = false;
+                out.zero_pii_verified = false;
                 out.version = rec.version;
-                out.status = rec.status;
+                out.status = metadata_status(&rec.status).into();
                 out.audit_checksum = rec.audit_checksum;
                 out.updated_at_ms = rec.updated_at_ms;
                 Some(out)
@@ -648,8 +667,8 @@ impl PacketSplitterService {
                     "boundary_split_f1 must be within 0.0..=1.0".into(),
                 ));
             }
-            current.boundary_split_f1 = f1;
-            current.boundary_split_f1_sla_met = f1 >= TARGET_BOUNDARY_SPLIT_F1;
+            current.boundary_split_f1 = 0.0;
+            current.boundary_split_f1_sla_met = false;
         }
         if let Some(tags) = req.zero_pii_tags {
             let mut validated = BTreeSet::new();
@@ -657,18 +676,18 @@ impl PacketSplitterService {
                 validated.insert(validate_zero_pii_tag(&tag)?);
             }
             current.zero_pii_tags = validated.into_iter().collect();
-            current.zero_pii_verified = true;
+            current.zero_pii_verified = false;
         }
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
         current.degraded_mode = degraded;
         if degraded {
-            current.status = "degraded_rule_fallback".to_string();
+            current.status = "metadata_only_degraded_fallback".to_string();
         } else if !current.edge_case_escalations.is_empty() {
-            current.status = "escalated_r38_review".to_string();
+            current.status = "metadata_only_review_requested".to_string();
         } else {
-            current.status = "classified_split_ready".to_string();
+            current.status = "metadata_only_split_proposal".to_string();
         }
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, id, &current.audit_checksum);
@@ -792,11 +811,11 @@ mod tests {
         assert_eq!(resp.split_indices[2].start_page, 4);
         assert_eq!(resp.split_indices[2].end_page, 4);
         assert_eq!(resp.split_indices[2].doc_type_tag, "bank_statement");
-        assert!(resp.zero_pii_verified);
-        assert!(resp.boundary_split_f1_sla_met);
+        assert!(!resp.zero_pii_verified);
+        assert!(!resp.boundary_split_f1_sla_met);
         assert!(resp.edge_case_escalations.is_empty());
-        assert_eq!(resp.status, "classified_split_ready");
-        assert_eq!(ledger.tenant_total_units("t1"), 4);
+        assert_eq!(resp.status, "metadata_only_split_proposal");
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
     }
 
     #[test]
@@ -862,7 +881,7 @@ mod tests {
         assert!(resp.split_indices[0].context_window_used);
         assert!(resp.split_indices[0].escalated_to_r38);
         assert_eq!(resp.edge_case_escalations, vec![2]);
-        assert_eq!(resp.status, "escalated_r38_review");
+        assert_eq!(resp.status, "metadata_only_review_requested");
     }
 
     #[test]
@@ -873,7 +892,7 @@ mod tests {
         req.pages[3].confidence = 0.55;
         let (resp, _) = svc.create("t1", "idem-esc", req).unwrap();
         assert_eq!(resp.edge_case_escalations, vec![3, 4]);
-        assert_eq!(resp.status, "escalated_r38_review");
+        assert_eq!(resp.status, "metadata_only_review_requested");
         assert!(resp.split_indices[1].escalated_to_r38);
         assert!(resp.split_indices[2].escalated_to_r38);
     }
@@ -912,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn tracks_boundary_split_f1_sla_threshold() {
+    fn caller_scores_cannot_certify_boundary_f1() {
         let (_dir, svc, _, _) = make_service();
         let mut req = valid_req();
         req.boundary_split_f1 = 0.94;
@@ -934,7 +953,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(updated.version, 2);
-        assert!(updated.boundary_split_f1_sla_met);
+        assert!(!updated.boundary_split_f1_sla_met);
+        assert_eq!(updated.boundary_split_f1, 0.0);
         assert_eq!(updated.zero_pii_tags, vec!["insurance_eob", "lab_report"]);
     }
 
@@ -946,7 +966,7 @@ mod tests {
         assert!(!r1);
         assert!(r2);
         assert_eq!(a.id, b.id);
-        assert_eq!(ledger.tenant_total_units("t1"), 4);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
 
         let mut mod_req = valid_req();
         mod_req.packet_id = "different-packet.pdf".into();
@@ -993,8 +1013,10 @@ mod tests {
     #[test]
     fn tenant_isolation_blocks_cross_tenant_read_and_list() {
         let (_dir, svc, _, _) = make_service();
-        let (t1_rec, _) = svc.create("t1", "idem-t1", valid_req()).unwrap();
-        let (t2_rec, _) = svc.create("t2", "idem-t2", valid_req()).unwrap();
+        let mut req = valid_req();
+        req.id = Some("same-id".into());
+        let (t1_rec, _) = svc.create("t1", "idem-t1", req.clone()).unwrap();
+        let (t2_rec, _) = svc.create("t2", "idem-t2", req).unwrap();
         assert_ne!(t1_rec.id, t2_rec.id);
         assert!(matches!(
             svc.get("t2", &t1_rec.id),
@@ -1010,7 +1032,22 @@ mod tests {
         resilience.set_tenant_degraded("t1", true);
         let (resp, _) = svc.create("t1", "i-deg", valid_req()).unwrap();
         assert!(resp.degraded_mode);
-        assert_eq!(resp.status, "degraded_rule_fallback");
+        assert_eq!(resp.status, "metadata_only_degraded_fallback");
+    }
+
+    #[test]
+    fn rejects_duplicate_missing_and_zero_norm_pages() {
+        let mut req = valid_req();
+        req.pages[1].page_index = 1;
+        assert!(validate_request(&req).is_err());
+        req.pages[1].page_index = 3;
+        assert!(validate_request(&req).is_err());
+        req.pages[1].page_index = 2;
+        req.pages[1].embedding = vec![0.0; 3];
+        assert!(validate_request(&req).is_err());
+        req.pages = vec![valid_req().pages[0].clone(); 301];
+        assert!(validate_request(&req).is_err());
+        assert_eq!(classify_and_split(&[], true, 0.85, 0.45, false).0.len(), 0);
     }
 
     #[test]
@@ -1058,6 +1095,6 @@ mod tests {
             svc.get("t1", &created.id),
             Err(KernelError::NotFound(_))
         ));
-        assert_eq!(ledger.tenant_total_units("t1"), 4);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
     }
 }

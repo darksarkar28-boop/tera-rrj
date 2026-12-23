@@ -1,0 +1,44 @@
+name: R34-F56 local packet PDF
+on:
+  pull_request:
+    paths:
+      - 'ocr/packet-splitter/**'
+      - 'scripts/ci/test_r34_f56_contract.py'
+      - '.github/workflows/r34-f56-packet-pdf.yml'
+  push:
+    branches: [feat/r34-f56-packet-splitter]
+    paths:
+      - 'ocr/packet-splitter/**'
+      - 'scripts/ci/test_r34_f56_contract.py'
+      - '.github/workflows/r34-f56-packet-pdf.yml'
+permissions:
+  contents: read
+jobs:
+  packet-pdf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install local OCR runtime
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-eng
+          pdfinfo -v
+          tesseract --version
+      - name: Actual scanned PDF boundary verification
+        working-directory: ocr/packet-splitter
+        run: python3 -m unittest -v test_packet_pdf
+      - name: Real 300-page PDF entry-point smoke
+        if: github.event_name == 'pull_request'
+        working-directory: ocr/packet-splitter
+        run: python3 stress_packet_pdf.py
+      - name: Rust metadata validation
+        working-directory: ocr/packet-splitter
+        run: |
+          cargo fmt -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets
+      - name: Structural contract
+        run: python3 scripts/ci/test_r34_f56_contract.py

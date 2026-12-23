@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/darksarkar28-boop/tera-rrj"
-description = "Feature R34-F56: Multi-Document Packet Boundary & Doc-Type Classifier (ONNX page-embedding boundary splits, 2-page context window, zero-PII doc-type tags, R38 edge-case escalations)"
+description = "R34-F56 external embedding metadata boundary proposals and closed taxonomy"
 
 [dependencies]
 blake3 = "1"
