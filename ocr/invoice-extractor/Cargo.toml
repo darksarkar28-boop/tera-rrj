@@ -4,13 +4,14 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/darksarkar28-boop/tera-rrj"
-description = "Feature R34-F57: Pre-Built Invoice, Receipt, PO & GST/VAT Extractor (deterministic line-item arithmetic reconciliation, GSTIN/VAT validation, vendor normalization, >98.5% F1 SLA)"
+description = "Feature R34-F57: Pre-Built Invoice, Receipt, PO & GST/VAT Extractor (deterministic line-item arithmetic reconciliation, tax-ID shape checks, vendor normalization)"
 
 [dependencies]
 blake3 = "1"
 hex = "0.4"
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.149"
+serde_json = { version = "1.0.149", features = ["arbitrary_precision"] }
+unicode-normalization = "0.1"
 tera-rrj-kernel = { path = "../../core/kernel" }
 
 [dev-dependencies]

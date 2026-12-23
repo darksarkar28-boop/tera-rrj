@@ -12,6 +12,7 @@ use tera_rrj_kernel::{
     OtelRingBuffer, TenantResilienceController, WalEntityRepository, WalUsageLedger,
     compile_bounded_dag,
 };
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 pub const FEATURE_ID: &str = "R34-F57";
 pub const ROUTE_SHORT: &str = "/api/v2/tera_rrj/invoice-extractor";
@@ -26,13 +27,67 @@ pub const ALLOWED_DOCUMENT_KINDS: &[&str] = &[
     "vat_invoice",
 ];
 pub const DEFAULT_CENTS_TOLERANCE: i64 = 2;
-pub const MAX_CENTS_TOLERANCE: i64 = 100;
+pub const MAX_CENTS_TOLERANCE: i64 = 2;
+const QUANTITY_SCALE: i128 = 1_000_000;
+const CURRENCIES: &[&str] = &[
+    "USD", "INR", "EUR", "GBP", "AUD", "CAD", "CHF", "SGD", "NZD",
+];
 pub const TARGET_HEADER_LINE_F1: f64 = 0.985;
+
+/// Exact positive decimal quantity, accepting legacy JSON numbers without f64 conversion.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(transparent)]
+pub struct Quantity(pub String);
+
+impl<'de> Deserialize<'de> for Quantity {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Input {
+            Text(String),
+            Number(serde_json::Number),
+        }
+        let raw = match Input::deserialize(deserializer)? {
+            Input::Text(text) => text,
+            Input::Number(number) => number.to_string(),
+        };
+        let quantity = Self(raw);
+        quantity.scaled().map_err(serde::de::Error::custom)?;
+        Ok(quantity)
+    }
+}
+
+impl Quantity {
+    fn scaled(&self) -> Result<i128, &'static str> {
+        let (whole, fraction) = self.0.split_once('.').unwrap_or((&self.0, ""));
+        if whole.is_empty()
+            || whole.len() > 9
+            || fraction.len() > 6
+            || !whole.bytes().all(|c| c.is_ascii_digit())
+            || !fraction.bytes().all(|c| c.is_ascii_digit())
+            || (self.0.contains('.') && fraction.is_empty())
+        {
+            return Err("quantity must be a positive decimal with up to six fractional digits");
+        }
+        let integral = whole.parse::<i128>().map_err(|_| "invalid quantity")?;
+        let fractional = if fraction.is_empty() {
+            0
+        } else {
+            fraction.parse::<i128>().map_err(|_| "invalid quantity")?
+                * 10_i128.pow((6 - fraction.len()) as u32)
+        };
+        let scaled = integral * QUANTITY_SCALE + fractional;
+        if scaled == 0 {
+            return Err("quantity must be positive");
+        }
+        Ok(scaled)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LineItem {
     pub description: String,
-    pub quantity: f64,
+    pub quantity: Quantity,
     pub unit_price_cents: i64,
     #[serde(default)]
     pub line_total_cents: Option<i64>,
@@ -75,7 +130,7 @@ const fn default_cents_tolerance() -> i64 {
 }
 
 const fn default_header_line_f1() -> f64 {
-    0.99
+    0.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +172,8 @@ pub struct InvoiceExtractorResponse {
     pub vendor_tax_id: Option<String>,
     pub tax_id_kind: Option<String>,
     pub tax_id_valid: bool,
+    #[serde(default)]
+    pub tax_id_shape_matches: bool,
     pub invoice_number: String,
     pub currency: String,
     pub line_items: Vec<LineItem>,
@@ -164,10 +221,11 @@ fn blake3_hex(bytes: &[u8]) -> String {
 #[must_use]
 pub fn normalize_vendor_name(raw: &str) -> String {
     let cleaned: String = raw
-        .chars()
+        .nfkc()
+        .flat_map(char::to_lowercase)
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c.is_ascii_whitespace() {
-                c.to_ascii_lowercase()
+            if c.is_alphanumeric() || is_combining_mark(c) || c.is_whitespace() {
+                c
             } else {
                 ' '
             }
@@ -228,7 +286,7 @@ fn is_eu_vat(tax_id: &str) -> bool {
         && b[2..].iter().all(u8::is_ascii_alphanumeric)
 }
 
-/// Validates an optional GST/VAT tax identifier against Indian GSTIN (15 chars) or EU VAT format.
+/// Checks only an optional GST/VAT identifier shape, not checksum or registration.
 pub fn validate_tax_id(
     tax_id: Option<&str>,
 ) -> Result<(Option<String>, Option<String>), KernelError> {
@@ -247,9 +305,9 @@ pub fn validate_tax_id(
     if is_eu_vat(&normalized) {
         return Ok((Some(normalized), Some("EU_VAT".to_string())));
     }
-    Err(KernelError::Validation(format!(
-        "vendor_tax_id '{normalized}' is neither a valid 15-char Indian GSTIN nor an EU VAT ID"
-    )))
+    Err(KernelError::Validation(
+        "vendor_tax_id has an unsupported GST/VAT shape".into(),
+    ))
 }
 
 fn reconcile_arithmetic(
@@ -260,9 +318,9 @@ fn reconcile_arithmetic(
     grand_total_cents: i64,
     cents_tolerance: i64,
 ) -> Result<ArithmeticCheck, KernelError> {
-    if line_items.is_empty() {
+    if line_items.is_empty() || line_items.len() > 500 {
         return Err(KernelError::Validation(
-            "line_items must contain at least one entry".into(),
+            "line_items must contain 1 to 500 entries".into(),
         ));
     }
     if !(0..=MAX_CENTS_TOLERANCE).contains(&cents_tolerance) {
@@ -274,39 +332,59 @@ fn reconcile_arithmetic(
         || tax_amount_cents < 0
         || discount_amount_cents < 0
         || grand_total_cents < 0
+        || discount_amount_cents > subtotal_cents
     {
         return Err(KernelError::Validation(
             "monetary amounts must be non-negative".into(),
         ));
     }
 
+    let overflow = || KernelError::Validation("monetary amount overflow".into());
     let mut computed_line_sum_cents: i64 = 0;
+    let mut reported_line_sum_cents: i64 = 0;
     for (idx, item) in line_items.iter().enumerate() {
-        if item.description.trim().is_empty() {
+        if item.description.trim().is_empty() || item.description.len() > 1024 {
             return Err(KernelError::Validation(format!(
                 "line_items[{idx}].description is required"
             )));
         }
-        if !item.quantity.is_finite() || item.quantity <= 0.0 {
-            return Err(KernelError::Validation(format!(
-                "line_items[{idx}].quantity must be finite and > 0"
-            )));
-        }
+        let quantity = item
+            .quantity
+            .scaled()
+            .map_err(|e| KernelError::Validation(e.into()))?;
         if item.unit_price_cents < 0 {
+            return Err(KernelError::Validation(
+                "unit price must be non-negative".into(),
+            ));
+        }
+        // Positive quantities: decimal multiplication followed by half-up rounding to minor units.
+        let product = quantity
+            .checked_mul(i128::from(item.unit_price_cents))
+            .ok_or_else(overflow)?;
+        let rounded = product
+            .checked_add(QUANTITY_SCALE / 2)
+            .ok_or_else(overflow)?
+            / QUANTITY_SCALE;
+        let expected_line_cents = i64::try_from(rounded).map_err(|_| overflow())?;
+        let reported_line_cents = item.line_total_cents.filter(|v| *v >= 0).ok_or_else(|| {
+            KernelError::Validation("reported line total required and non-negative".into())
+        })?;
+        if expected_line_cents.abs_diff(reported_line_cents) > cents_tolerance as u64 {
             return Err(KernelError::Validation(format!(
-                "line_items[{idx}].unit_price_cents must be non-negative"
+                "line_items[{idx}] arithmetic mismatch"
             )));
         }
-        let expected_line_cents = (item.quantity * item.unit_price_cents as f64).round() as i64;
-        if let Some(reported_line_cents) = item.line_total_cents {
-            let line_delta = (expected_line_cents - reported_line_cents).abs();
-            if line_delta > cents_tolerance {
-                return Err(KernelError::Validation(format!(
-                    "line_items[{idx}] arithmetic mismatch: expected {expected_line_cents} cents, got {reported_line_cents} cents (tolerance {cents_tolerance})"
-                )));
-            }
-        }
-        computed_line_sum_cents = computed_line_sum_cents.saturating_add(expected_line_cents);
+        computed_line_sum_cents = computed_line_sum_cents
+            .checked_add(expected_line_cents)
+            .ok_or_else(overflow)?;
+        reported_line_sum_cents = reported_line_sum_cents
+            .checked_add(reported_line_cents)
+            .ok_or_else(overflow)?;
+    }
+    if reported_line_sum_cents.abs_diff(subtotal_cents) > cents_tolerance as u64 {
+        return Err(KernelError::Validation(
+            "reported line sum does not match subtotal".into(),
+        ));
     }
 
     let line_sum_delta_cents = (computed_line_sum_cents - subtotal_cents).abs();
@@ -317,8 +395,9 @@ fn reconcile_arithmetic(
     }
 
     let computed_grand_total_cents = subtotal_cents
-        .saturating_add(tax_amount_cents)
-        .saturating_sub(discount_amount_cents);
+        .checked_sub(discount_amount_cents)
+        .and_then(|v| v.checked_add(tax_amount_cents))
+        .ok_or_else(overflow)?;
     let grand_total_delta_cents = (computed_grand_total_cents - grand_total_cents).abs();
     if grand_total_delta_cents > cents_tolerance {
         return Err(KernelError::Validation(format!(
@@ -334,10 +413,21 @@ fn reconcile_arithmetic(
     })
 }
 
+fn require_kind_tax_shape(kind: &str, tax_kind: Option<&str>) -> Result<(), KernelError> {
+    if (kind == "gst_invoice" && tax_kind != Some("IN_GSTIN"))
+        || (kind == "vat_invoice" && tax_kind != Some("EU_VAT"))
+    {
+        return Err(KernelError::Validation(
+            "document kind requires matching tax-ID shape".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_request(
     req: &InvoiceExtractorRequest,
 ) -> Result<(ArithmeticCheck, Option<String>, Option<String>), KernelError> {
-    if req.document_id.trim().is_empty() {
+    if req.document_id.trim().is_empty() || req.document_id.len() > 512 {
         return Err(KernelError::Validation("document_id is required".into()));
     }
     if !ALLOWED_DOCUMENT_KINDS.contains(&req.document_kind.as_str()) {
@@ -346,15 +436,18 @@ fn validate_request(
             req.document_kind
         )));
     }
-    if req.vendor_name.trim().is_empty() {
+    if req.vendor_name.trim().is_empty()
+        || req.vendor_name.len() > 512
+        || normalize_vendor_name(&req.vendor_name).is_empty()
+    {
         return Err(KernelError::Validation("vendor_name is required".into()));
     }
-    if req.invoice_number.trim().is_empty() {
+    if req.invoice_number.trim().is_empty() || req.invoice_number.len() > 128 {
         return Err(KernelError::Validation("invoice_number is required".into()));
     }
-    if req.currency.trim().len() != 3 || !req.currency.bytes().all(|b| b.is_ascii_alphabetic()) {
+    if !CURRENCIES.contains(&req.currency.to_ascii_uppercase().as_str()) {
         return Err(KernelError::Validation(
-            "currency must be a 3-letter ISO-4217 code".into(),
+            "currency must be supported by the two-decimal minor-unit policy".into(),
         ));
     }
     if !req.header_line_f1.is_finite() || !(0.0..=1.0).contains(&req.header_line_f1) {
@@ -363,6 +456,7 @@ fn validate_request(
         ));
     }
     let (norm_tax_id, tax_id_kind) = validate_tax_id(req.vendor_tax_id.as_deref())?;
+    require_kind_tax_shape(&req.document_kind, tax_id_kind.as_deref())?;
     let check = reconcile_arithmetic(
         &req.line_items,
         req.subtotal_cents,
@@ -374,9 +468,42 @@ fn validate_request(
     Ok((check, norm_tax_id, tax_id_kind))
 }
 
+fn sanitize_projection(out: &mut InvoiceExtractorResponse, status: &str) {
+    out.tax_id_shape_matches = out.tax_id_kind.is_some();
+    out.tax_id_valid = false;
+    out.header_line_f1 = 0.0;
+    out.f1_sla_met = false;
+    out.status = if out.degraded_mode {
+        "metadata_degraded_review_required"
+    } else {
+        "metadata_arithmetic_reconciled_review_required"
+    }
+    .into();
+    if !status.starts_with("metadata_") {
+        out.arithmetic_reconciled = false;
+        out.status = "historical_metadata_recheck_required".into();
+    }
+}
+
+/// Stateless independent arithmetic check used by the local PDF adapter.
+pub fn verify_fields(req: &InvoiceExtractorRequest) -> Result<serde_json::Value, KernelError> {
+    let (check, _, kind) = validate_request(req)?;
+    Ok(serde_json::json!({
+        "computed_line_sum_cents": check.computed_line_sum_cents,
+        "computed_grand_total_cents": check.computed_grand_total_cents,
+        "line_sum_delta_cents": check.line_sum_delta_cents,
+        "grand_total_delta_cents": check.grand_total_delta_cents,
+        "arithmetic_reconciled": true,
+        "normalized_vendor_name": normalize_vendor_name(&req.vendor_name),
+        "tax_id_shape_matches": kind.is_some(),
+        "tax_id_kind": kind,
+        "tax_id_registration_verified": false,
+        "posting_authorized": false,
+    }))
+}
+
 pub struct InvoiceExtractorService {
     repo: Arc<WalEntityRepository>,
-    ledger: Arc<WalUsageLedger>,
     resilience: Arc<TenantResilienceController>,
     otel: Arc<OtelRingBuffer>,
 }
@@ -384,13 +511,12 @@ pub struct InvoiceExtractorService {
 impl InvoiceExtractorService {
     pub fn new(
         repo: Arc<WalEntityRepository>,
-        ledger: Arc<WalUsageLedger>,
+        _ledger: Arc<WalUsageLedger>,
         resilience: Arc<TenantResilienceController>,
         otel: Arc<OtelRingBuffer>,
     ) -> Self {
         Self {
             repo,
-            ledger,
             resilience,
             otel,
         }
@@ -411,41 +537,42 @@ impl InvoiceExtractorService {
             compile_bounded_dag(dag)?.execution_order
         } else {
             vec![
-                "header_line_extraction".into(),
-                "vendor_normalization_r38".into(),
-                "gst_vat_tax_id_validation".into(),
+                "caller_supplied_fields_only".into(),
+                "local_vendor_normalization_hint".into(),
+                "gst_vat_tax_id_shape_only".into(),
                 "minor_unit_arithmetic_reconciliation".into(),
             ]
         };
 
         let request_digest = blake3_hex(&serde_json::to_vec(&req).unwrap_or_default());
-        let id = req
+        let key = req
             .id
-            .clone()
+            .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                format!(
-                    "f57-{}",
-                    &blake3_hex(format!("{tenant_id}:{request_digest}").as_bytes())[..12]
-                )
-            });
+            .unwrap_or(&request_digest);
+        let id = format!(
+            "f57-{}",
+            blake3_hex(&serde_json::to_vec(&(tenant_id, key, idempotency_key))?)
+        );
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
-        let f1_sla_met = req.header_line_f1 >= TARGET_HEADER_LINE_F1;
-        let tax_id_valid = norm_tax_id.is_some();
+        let f1_sla_met = false;
+        let tax_id_shape_matches = norm_tax_id.is_some();
         let normalized_vendor_name = normalize_vendor_name(&req.vendor_name);
 
         let status = if degraded {
-            "degraded_extraction_queued".to_string()
-        } else if f1_sla_met {
-            "reconciled_verified".to_string()
+            "metadata_degraded_review_required".to_string()
         } else {
-            "reconciled_low_f1_review".to_string()
+            "metadata_arithmetic_reconciled_review_required".to_string()
         };
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, &id, idempotency_key);
-        chain.push("EXTRACTED", &req.document_kind, &normalized_vendor_name);
+        chain.push(
+            "METADATA_RECEIVED",
+            &req.document_kind,
+            "local_review_required",
+        );
         chain.push(
             "RECONCILED",
             &status,
@@ -465,7 +592,8 @@ impl InvoiceExtractorService {
             normalized_vendor_name,
             vendor_tax_id: norm_tax_id,
             tax_id_kind,
-            tax_id_valid,
+            tax_id_valid: false,
+            tax_id_shape_matches,
             invoice_number: req.invoice_number,
             currency: req.currency.to_ascii_uppercase(),
             line_items: req.line_items,
@@ -479,7 +607,7 @@ impl InvoiceExtractorService {
             grand_total_delta_cents: check.grand_total_delta_cents,
             cents_tolerance: req.cents_tolerance,
             arithmetic_reconciled: true,
-            header_line_f1: req.header_line_f1,
+            header_line_f1: 0.0,
             f1_sla_met,
             degraded_mode: degraded,
             execution_plan,
@@ -504,16 +632,11 @@ impl InvoiceExtractorService {
             updated_at_ms: ts,
         })?;
 
-        if !replayed {
-            self.ledger
-                .record_usage(tenant_id, FEATURE_ID, &record.id, 1)?;
-        }
-
         self.otel.push(OtelEvent {
             feature_id: FEATURE_ID.to_string(),
             tenant_id: tenant_id.to_string(),
             correlation_id: req.correlation_id.unwrap_or_else(|| record.id.clone()),
-            action: "invoice_extracted".to_string(),
+            action: "invoice_metadata_reconciled".to_string(),
             latency_ms,
             degraded,
             timestamp_ms: ts,
@@ -521,7 +644,7 @@ impl InvoiceExtractorService {
 
         let mut out: InvoiceExtractorResponse = serde_json::from_str(&record.payload_json)?;
         out.version = record.version;
-        out.status = record.status;
+        sanitize_projection(&mut out, &record.status);
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
         Ok((out, replayed))
@@ -534,7 +657,7 @@ impl InvoiceExtractorService {
             .ok_or_else(|| KernelError::NotFound(format!("invoice extraction {id} not found")))?;
         let mut out: InvoiceExtractorResponse = serde_json::from_str(&record.payload_json)?;
         out.version = record.version;
-        out.status = record.status;
+        sanitize_projection(&mut out, &record.status);
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
         Ok(out)
@@ -549,7 +672,7 @@ impl InvoiceExtractorService {
                 let mut out: InvoiceExtractorResponse =
                     serde_json::from_str(&rec.payload_json).ok()?;
                 out.version = rec.version;
-                out.status = rec.status;
+                sanitize_projection(&mut out, &rec.status);
                 out.audit_checksum = rec.audit_checksum;
                 out.updated_at_ms = rec.updated_at_ms;
                 Some(out)
@@ -578,7 +701,10 @@ impl InvoiceExtractorService {
             current.document_kind = kind;
         }
         if let Some(vendor) = req.vendor_name {
-            if vendor.trim().is_empty() {
+            if vendor.trim().is_empty()
+                || vendor.len() > 512
+                || normalize_vendor_name(&vendor).is_empty()
+            {
                 return Err(KernelError::Validation(
                     "vendor_name cannot be empty".into(),
                 ));
@@ -588,7 +714,8 @@ impl InvoiceExtractorService {
         }
         if let Some(tax_id) = req.vendor_tax_id {
             let (norm_tax_id, tax_id_kind) = validate_tax_id(Some(&tax_id))?;
-            current.tax_id_valid = norm_tax_id.is_some();
+            current.tax_id_shape_matches = norm_tax_id.is_some();
+            current.tax_id_valid = false;
             current.vendor_tax_id = norm_tax_id;
             current.tax_id_kind = tax_id_kind;
         }
@@ -616,9 +743,15 @@ impl InvoiceExtractorService {
                     "header_line_f1 must be within 0.0..=1.0".into(),
                 ));
             }
-            current.header_line_f1 = f1;
+            current.header_line_f1 = 0.0;
         }
 
+        require_kind_tax_shape(&current.document_kind, current.tax_id_kind.as_deref())?;
+        if !CURRENCIES.contains(&current.currency.to_ascii_uppercase().as_str()) {
+            return Err(KernelError::Validation(
+                "unsupported currency precision".into(),
+            ));
+        }
         let check = reconcile_arithmetic(
             &current.line_items,
             current.subtotal_cents,
@@ -632,17 +765,15 @@ impl InvoiceExtractorService {
         current.line_sum_delta_cents = check.line_sum_delta_cents;
         current.grand_total_delta_cents = check.grand_total_delta_cents;
         current.arithmetic_reconciled = true;
-        current.f1_sla_met = current.header_line_f1 >= TARGET_HEADER_LINE_F1;
+        current.f1_sla_met = false;
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
         current.degraded_mode = degraded;
         current.status = if degraded {
-            "degraded_extraction_queued".to_string()
-        } else if current.f1_sla_met {
-            "reconciled_verified".to_string()
+            "metadata_degraded_review_required".to_string()
         } else {
-            "reconciled_low_f1_review".to_string()
+            "metadata_arithmetic_reconciled_review_required".to_string()
         };
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, id, &current.audit_checksum);
@@ -681,7 +812,13 @@ impl InvoiceExtractorService {
             &resp.id,
             &resp.audit_checksum,
             resp.degraded_mode,
-            serde_json::to_value(resp).unwrap_or_default(),
+            serde_json::json!({
+                "document_kind": resp.document_kind,
+                "arithmetic_reconciled": resp.arithmetic_reconciled,
+                "review_required": true,
+                "posting_authorized": false,
+                "review_delivery": "not_dispatched",
+            }),
         )
     }
 }
@@ -720,13 +857,13 @@ mod tests {
             line_items: vec![
                 LineItem {
                     description: "OCR Standard Pages".into(),
-                    quantity: 10.0,
+                    quantity: Quantity("10".into()),
                     unit_price_cents: 250,
                     line_total_cents: Some(2_500),
                 },
                 LineItem {
                     description: "Table Extraction Add-on".into(),
-                    quantity: 2.0,
+                    quantity: Quantity("2".into()),
                     unit_price_cents: 1_000,
                     line_total_cents: Some(2_000),
                 },
@@ -755,9 +892,12 @@ mod tests {
         assert_eq!(resp.line_sum_delta_cents, 0);
         assert_eq!(resp.grand_total_delta_cents, 0);
         assert_eq!(resp.normalized_vendor_name, "acme cloud services");
-        assert!(resp.f1_sla_met);
-        assert_eq!(resp.status, "reconciled_verified");
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert!(!resp.f1_sla_met);
+        assert_eq!(
+            resp.status,
+            "metadata_arithmetic_reconciled_review_required"
+        );
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
     }
 
     #[test]
@@ -784,7 +924,8 @@ mod tests {
         gst.invoice_number = "GST-303".into();
         let (g, _) = svc.create("t1", "idem-gst", gst).unwrap();
         assert_eq!(g.tax_id_kind.as_deref(), Some("IN_GSTIN"));
-        assert!(g.tax_id_valid);
+        assert!(!g.tax_id_valid);
+        assert!(g.tax_id_shape_matches);
         assert_eq!(g.normalized_vendor_name, "bharat data systems");
 
         let mut vat = valid_invoice_req();
@@ -794,7 +935,8 @@ mod tests {
         vat.invoice_number = "VAT-404".into();
         let (v, _) = svc.create("t1", "idem-vat", vat).unwrap();
         assert_eq!(v.tax_id_kind.as_deref(), Some("EU_VAT"));
-        assert!(v.tax_id_valid);
+        assert!(!v.tax_id_valid);
+        assert!(v.tax_id_shape_matches);
     }
 
     #[test]
@@ -869,13 +1011,16 @@ mod tests {
     }
 
     #[test]
-    fn tracks_f1_sla_threshold() {
+    fn caller_f1_cannot_certify_accuracy() {
         let (_dir, svc, _, _) = make_service();
         let mut req = valid_invoice_req();
         req.header_line_f1 = 0.980; // below 0.985
         let (resp, _) = svc.create("t1", "idem-low-f1", req).unwrap();
         assert!(!resp.f1_sla_met);
-        assert_eq!(resp.status, "reconciled_low_f1_review");
+        assert_eq!(
+            resp.status,
+            "metadata_arithmetic_reconciled_review_required"
+        );
     }
 
     #[test]
@@ -886,7 +1031,7 @@ mod tests {
         assert!(!r1);
         assert!(r2);
         assert_eq!(a.id, b.id);
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
 
         let mut mod_req = valid_invoice_req();
         mod_req.invoice_number = "INV-CHANGED".into();
@@ -948,13 +1093,26 @@ mod tests {
     #[test]
     fn tenant_isolation_blocks_cross_tenant_access() {
         let (_dir, svc, _, _) = make_service();
-        let (t1_entry, _) = svc.create("t1", "idem-t1", valid_invoice_req()).unwrap();
+        let mut req = valid_invoice_req();
+        req.id = Some("same-invoice".into());
+        let (t1_entry, _) = svc.create("t1", "idem-t1", req.clone()).unwrap();
+        let (t2_entry, _) = svc.create("t2", "idem-t2", req).unwrap();
+        assert_ne!(t1_entry.id, t2_entry.id);
+        let mut same_tenant = valid_invoice_req();
+        same_tenant.id = Some("same-invoice".into());
+        same_tenant.invoice_number = "NEW".into();
+        let (different, _) = svc.create("t1", "idem-another", same_tenant).unwrap();
+        assert_ne!(different.id, t1_entry.id);
+        assert_eq!(
+            svc.get("t1", &t1_entry.id).unwrap().invoice_number,
+            "INV-2026-0042"
+        );
         assert!(matches!(
             svc.get("t2", &t1_entry.id),
             Err(KernelError::NotFound(_))
         ));
-        assert!(svc.list("t2").is_empty());
-        assert_eq!(svc.list("t1").len(), 1);
+        assert_eq!(svc.list("t2").len(), 1);
+        assert_eq!(svc.list("t1").len(), 2);
     }
 
     #[test]
@@ -963,7 +1121,48 @@ mod tests {
         resilience.set_tenant_degraded("t1", true);
         let (resp, _) = svc.create("t1", "idem-deg", valid_invoice_req()).unwrap();
         assert!(resp.degraded_mode);
-        assert_eq!(resp.status, "degraded_extraction_queued");
+        assert_eq!(resp.status, "metadata_degraded_review_required");
+    }
+
+    #[test]
+    fn decimal_half_up_no_overflow_or_missing_reported_totals() {
+        let row = LineItem {
+            description: "fraction".into(),
+            quantity: Quantity("0.335".into()),
+            unit_price_cents: 100,
+            line_total_cents: Some(34),
+        };
+        assert!(reconcile_arithmetic(std::slice::from_ref(&row), 34, 0, 0, 34, 0).is_ok());
+        let mut huge = row.clone();
+        huge.quantity = Quantity("999999999".into());
+        huge.unit_price_cents = i64::MAX;
+        assert!(reconcile_arithmetic(&[huge], i64::MAX, 1, 0, i64::MAX, 2).is_err());
+        let mut missing = row.clone();
+        missing.line_total_cents = None;
+        assert!(reconcile_arithmetic(&[missing], 34, 0, 0, 34, 2).is_err());
+        let mut negative = row.clone();
+        negative.line_total_cents = Some(i64::MIN);
+        assert!(reconcile_arithmetic(&[negative], 34, 0, 0, 34, 2).is_err());
+        assert!(reconcile_arithmetic(std::slice::from_ref(&row), 34, 0, 35, 0, 2).is_err());
+        let mut inflated = row.clone();
+        inflated.line_total_cents = Some(36);
+        assert!(reconcile_arithmetic(&[inflated.clone(), inflated], 68, 0, 0, 68, 2).is_err());
+        let q: Quantity = serde_json::from_str("0.335").unwrap();
+        assert_eq!(q.scaled().unwrap(), 335_000);
+        assert!(serde_json::from_str::<Quantity>("0.0000001").is_err());
+        assert!(serde_json::from_str::<Quantity>("1e-3").is_err());
+    }
+
+    #[test]
+    fn unicode_vendor_and_currency_policy() {
+        assert_eq!(normalize_vendor_name("श्री टेक्नोलॉजी Ltd."), "श्री टेक्नोलॉजी");
+        assert_eq!(normalize_vendor_name("株式会社 東京"), "株式会社 東京");
+        let mut req = valid_invoice_req();
+        req.currency = "JPY".into();
+        assert!(verify_fields(&req).is_err());
+        req.currency = "USD".into();
+        req.header_line_f1 = 1.0;
+        assert_eq!(verify_fields(&req).unwrap()["posting_authorized"], false);
     }
 
     #[test]
@@ -1012,6 +1211,6 @@ mod tests {
             svc.get("t1", &created.id),
             Err(KernelError::NotFound(_))
         ));
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
     }
 }
