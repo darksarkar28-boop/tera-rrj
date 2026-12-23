@@ -1,9 +1,7 @@
 //! Feature `R34-F62`: On-Premise / Sovereign Air-Gapped GPU Appliance (`ocr/sovereign-gpu-appliance`).
 //!
-//! Provisions and validates self-contained Helm or Docker Compose appliance bundles with
-//! strict FIPS 140-3 enforcement, zero-egress air-gapped SLA (`0` outbound packets),
-//! local-only VLM model checks, deterministic SHA-256 bundle digests, and
-//! `tensorrt -> onnx -> cpu_fallback` accelerator degradation chains.
+//! Metadata planning only; actual isolated CPU deployment probe lives in appliance/.
+//! Caller configuration is not evidence of FIPS, packet measurements or accelerator execution.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -123,6 +121,8 @@ pub struct SovereignGpuApplianceResponse {
     pub local_vlm_model: String,
     pub fallback_chain: Vec<String>,
     pub bundle_sha256: String,
+    #[serde(default)]
+    pub configuration_sha256: String,
     pub degraded_mode: bool,
     pub execution_plan: Vec<String>,
     pub latency_ms: u64,
@@ -270,9 +270,27 @@ fn compute_bundle_sha256(manifest: &BundleManifest<'_>) -> Result<String, Kernel
     Ok(sha256_hex(&bytes))
 }
 
+fn redact_unverified(resp: &mut SovereignGpuApplianceResponse) {
+    // Historical metadata digests were never image/archive digests.
+    if resp.configuration_sha256.is_empty() {
+        resp.configuration_sha256 = std::mem::take(&mut resp.bundle_sha256);
+    }
+    resp.bundle_sha256.clear();
+    resp.effective_backend = "unverified".into();
+    resp.fips_140_3_enabled = false;
+    resp.air_gap_sla_met = false;
+    resp.zero_egress_verified = false;
+    resp.execution_plan = vec!["metadata_only_not_provisioned".into()];
+    resp.status = if resp.degraded_mode {
+        "degraded_metadata_only".into()
+    } else {
+        "metadata_only_not_provisioned".into()
+    };
+}
+
 pub struct SovereignGpuApplianceService {
     repo: Arc<WalEntityRepository>,
-    ledger: Arc<WalUsageLedger>,
+    _ledger: Arc<WalUsageLedger>,
     resilience: Arc<TenantResilienceController>,
     otel: Arc<OtelRingBuffer>,
 }
@@ -280,13 +298,13 @@ pub struct SovereignGpuApplianceService {
 impl SovereignGpuApplianceService {
     pub fn new(
         repo: Arc<WalEntityRepository>,
-        ledger: Arc<WalUsageLedger>,
+        _ledger: Arc<WalUsageLedger>,
         resilience: Arc<TenantResilienceController>,
         otel: Arc<OtelRingBuffer>,
     ) -> Self {
         Self {
             repo,
-            ledger,
+            _ledger,
             resilience,
             otel,
         }
@@ -313,15 +331,10 @@ impl SovereignGpuApplianceService {
             req.outbound_packet_count,
         )?;
 
-        let execution_plan = if let Some(dag) = &req.dag {
-            compile_bounded_dag(dag)?.execution_order
-        } else {
-            vec![
-                "verify_fips_140_3_modules".into(),
-                "verify_zero_egress_air_gap".into(),
-                "package_sovereign_gpu_bundle".into(),
-            ]
-        };
+        if let Some(dag) = &req.dag {
+            compile_bounded_dag(dag)?;
+        }
+        let execution_plan = vec!["metadata_only_not_provisioned".into()];
 
         let request_digest = blake3_hex(&serde_json::to_vec(&req).unwrap_or_default());
         let id = req
@@ -337,17 +350,16 @@ impl SovereignGpuApplianceService {
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
-        let (effective_backend, fallback_chain) =
-            compute_fallback_chain(&accelerator_backend, degraded);
+        let (_, fallback_chain) = compute_fallback_chain(&accelerator_backend, degraded);
+        let effective_backend = "unverified".to_string();
         let status = if degraded {
-            "degraded_cpu_fallback".to_string()
+            "degraded_metadata_only".to_string()
         } else {
-            "air_gapped_ready".to_string()
+            "metadata_only_not_provisioned".to_string()
         };
-
-        let air_gap_sla_met = req.air_gapped_mode && req.outbound_packet_count == 0;
-        let zero_egress_verified = air_gap_sla_met;
-        let bundle_sha256 = compute_bundle_sha256(&BundleManifest {
+        let air_gap_sla_met = false;
+        let zero_egress_verified = false;
+        let configuration_sha256 = compute_bundle_sha256(&BundleManifest {
             feature_id: FEATURE_ID,
             entity_table: ENTITY_TABLE,
             appliance_name: &appliance_name,
@@ -362,8 +374,8 @@ impl SovereignGpuApplianceService {
         })?;
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, &id, idempotency_key);
-        chain.push("POLICY_VERIFIED", &status, &bundle_format);
-        chain.push(&status, "BUNDLE_SEALED", &bundle_sha256[..16]);
+        chain.push("CONFIGURATION_ONLY", &status, &bundle_format);
+        chain.push(&status, "CONFIGURATION_HASHED", &configuration_sha256[..16]);
 
         let latency_ms = start.elapsed().as_millis() as u64;
         let response = SovereignGpuApplianceResponse {
@@ -376,7 +388,7 @@ impl SovereignGpuApplianceService {
             accelerator_backend,
             effective_backend,
             bundle_format,
-            fips_140_3_enabled: req.fips_140_3_enabled,
+            fips_140_3_enabled: false,
             air_gapped_mode: req.air_gapped_mode,
             outbound_packet_count: req.outbound_packet_count,
             air_gap_sla_met,
@@ -384,7 +396,8 @@ impl SovereignGpuApplianceService {
             components,
             local_vlm_model,
             fallback_chain,
-            bundle_sha256,
+            bundle_sha256: String::new(),
+            configuration_sha256,
             degraded_mode: degraded,
             execution_plan,
             latency_ms,
@@ -408,16 +421,11 @@ impl SovereignGpuApplianceService {
             updated_at_ms: ts,
         })?;
 
-        if !replayed {
-            self.ledger
-                .record_usage(tenant_id, FEATURE_ID, &record.id, 1)?;
-        }
-
         self.otel.push(OtelEvent {
             feature_id: FEATURE_ID.to_string(),
             tenant_id: tenant_id.to_string(),
             correlation_id: req.correlation_id.unwrap_or_else(|| record.id.clone()),
-            action: "provision_appliance".to_string(),
+            action: "plan_appliance_configuration".to_string(),
             latency_ms,
             degraded,
             timestamp_ms: ts,
@@ -425,7 +433,7 @@ impl SovereignGpuApplianceService {
 
         let mut out: SovereignGpuApplianceResponse = serde_json::from_str(&record.payload_json)?;
         out.version = record.version;
-        out.status = record.status;
+        redact_unverified(&mut out);
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
         Ok((out, replayed))
@@ -442,7 +450,7 @@ impl SovereignGpuApplianceService {
             .ok_or_else(|| KernelError::NotFound(format!("appliance {id} not found")))?;
         let mut out: SovereignGpuApplianceResponse = serde_json::from_str(&record.payload_json)?;
         out.version = record.version;
-        out.status = record.status;
+        redact_unverified(&mut out);
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
         Ok(out)
@@ -457,7 +465,7 @@ impl SovereignGpuApplianceService {
                 let mut out: SovereignGpuApplianceResponse =
                     serde_json::from_str(&rec.payload_json).ok()?;
                 out.version = rec.version;
-                out.status = rec.status;
+                redact_unverified(&mut out);
                 out.audit_checksum = rec.audit_checksum;
                 out.updated_at_ms = rec.updated_at_ms;
                 Some(out)
@@ -495,27 +503,20 @@ impl SovereignGpuApplianceService {
             current.local_vlm_model = validate_local_vlm_model(&model)?;
         }
 
-        validate_sovereign_policy(
-            current.fips_140_3_enabled,
-            current.air_gapped_mode,
-            current.outbound_packet_count,
-        )?;
+        if !current.air_gapped_mode || current.outbound_packet_count != 0 {
+            return Err(KernelError::Validation(
+                "invalid air-gap configuration intent".into(),
+            ));
+        }
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
-        let (effective_backend, fallback_chain) =
-            compute_fallback_chain(&current.accelerator_backend, degraded);
-        current.effective_backend = effective_backend;
+        let (_, fallback_chain) = compute_fallback_chain(&current.accelerator_backend, degraded);
+        current.effective_backend = "unverified".into();
         current.fallback_chain = fallback_chain;
         current.degraded_mode = degraded;
-        current.status = if degraded {
-            "degraded_cpu_fallback".to_string()
-        } else {
-            "air_gapped_ready".to_string()
-        };
-        current.air_gap_sla_met = current.air_gapped_mode && current.outbound_packet_count == 0;
-        current.zero_egress_verified = current.air_gap_sla_met;
-        current.bundle_sha256 = compute_bundle_sha256(&BundleManifest {
+        redact_unverified(&mut current);
+        current.configuration_sha256 = compute_bundle_sha256(&BundleManifest {
             feature_id: FEATURE_ID,
             entity_table: ENTITY_TABLE,
             appliance_name: &current.appliance_name,
@@ -530,7 +531,11 @@ impl SovereignGpuApplianceService {
         })?;
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, id, &current.audit_checksum);
-        chain.push("UPDATED", &current.status, &current.bundle_sha256[..16]);
+        chain.push(
+            "UPDATED",
+            &current.status,
+            &current.configuration_sha256[..16],
+        );
         current.audit_checksum = chain.head().to_string();
         current.latency_ms = start.elapsed().as_millis() as u64;
         current.updated_at_ms = ts;
@@ -565,7 +570,11 @@ impl SovereignGpuApplianceService {
             &resp.id,
             &resp.audit_checksum,
             resp.degraded_mode,
-            serde_json::to_value(resp).unwrap_or_default(),
+            {
+                let mut sanitized = resp.clone();
+                redact_unverified(&mut sanitized);
+                serde_json::to_value(sanitized).unwrap_or_default()
+            },
         )
     }
 }
@@ -618,23 +627,28 @@ mod tests {
         let (resp, replayed) = svc.create("t1", "idem-1", valid_req()).unwrap();
         assert!(!replayed);
         assert_eq!(resp.feature_id, FEATURE_ID);
-        assert_eq!(resp.status, "air_gapped_ready");
-        assert_eq!(resp.effective_backend, "tensorrt");
+        assert_eq!(resp.status, "metadata_only_not_provisioned");
+        assert_eq!(resp.effective_backend, "unverified");
         assert_eq!(
             resp.fallback_chain,
             vec!["tensorrt", "onnx", "cpu_fallback"]
         );
-        assert!(resp.air_gap_sla_met);
-        assert!(resp.zero_egress_verified);
-        assert!(resp.fips_140_3_enabled);
+        assert!(!resp.air_gap_sla_met);
+        assert!(!resp.zero_egress_verified);
+        assert!(!resp.fips_140_3_enabled);
         assert_eq!(resp.local_vlm_model, "granite-docling-v2");
         assert_eq!(resp.components, vec!["pdfium", "onnx", "vllm", "postgres"]);
-        assert_eq!(resp.bundle_sha256.len(), 64);
-        assert!(resp.bundle_sha256.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert!(resp.bundle_sha256.is_empty());
+        assert_eq!(resp.configuration_sha256.len(), 64);
+        assert!(
+            resp.configuration_sha256
+                .chars()
+                .all(|c| c.is_ascii_hexdigit())
+        );
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
 
         let fetched = svc.get("t1", &resp.id).unwrap();
-        assert_eq!(fetched.bundle_sha256, resp.bundle_sha256);
+        assert_eq!(fetched.configuration_sha256, resp.configuration_sha256);
         assert_eq!(svc.list("t1").len(), 1);
     }
 
@@ -716,7 +730,7 @@ mod tests {
         assert!(!r1);
         assert!(r2);
         assert_eq!(a.id, b.id);
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
 
         let mut mod_req = valid_req();
         mod_req.bundle_format = "docker_compose".into();
@@ -750,7 +764,7 @@ mod tests {
         assert_eq!(updated.accelerator_backend, "onnx");
         assert_eq!(updated.bundle_format, "docker_compose");
         assert_eq!(updated.fallback_chain, vec!["onnx", "cpu_fallback"]);
-        assert_ne!(updated.bundle_sha256, created.bundle_sha256);
+        assert_ne!(updated.configuration_sha256, created.configuration_sha256);
 
         let stale = svc.update(
             "t1",
@@ -794,8 +808,8 @@ mod tests {
         resilience.set_tenant_degraded("t1", true);
         let (resp, _) = svc.create("t1", "i-deg", valid_req()).unwrap();
         assert!(resp.degraded_mode);
-        assert_eq!(resp.status, "degraded_cpu_fallback");
-        assert_eq!(resp.effective_backend, "cpu_fallback");
+        assert_eq!(resp.status, "degraded_metadata_only");
+        assert_eq!(resp.effective_backend, "unverified");
         assert_eq!(resp.fallback_chain, vec!["cpu_fallback"]);
     }
 
@@ -864,6 +878,6 @@ mod tests {
             ),
             Err(KernelError::NotFound(_))
         ));
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
     }
 }
