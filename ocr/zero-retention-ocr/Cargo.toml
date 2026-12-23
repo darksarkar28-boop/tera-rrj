@@ -4,9 +4,13 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/darksarkar28-boop/tera-rrj"
-description = "Feature R34-F53: Zero-Retention R08 E2EE Memory-Only OCR Mode (HIPAA/SOC2/GDPR ZDR, local/VPC vLLM-only policy, explicit buffer zeroization, and HMAC-SHA256 signed cryptographic wipe proofs)"
+description = "Feature R34-F53: bounded memory-only encrypted-buffer worker and unverified metadata lifecycle"
 
 [dependencies]
+aes-gcm = { version = "=0.10.3", features = ["zeroize"] }
+aes = { version = "=0.8.4", features = ["zeroize"] }
+zeroize = "=1.8.2"
+libc = "0.2"
 blake3 = "1"
 hex = "0.4"
 hmac = "0.12"

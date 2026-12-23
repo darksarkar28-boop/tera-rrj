@@ -1,32 +1,20 @@
 //! Feature `R34-F53`: Zero-Retention R08 E2EE Memory-Only OCR Mode (`ocr/zero-retention-ocr`).
 //!
-//! Service-only crate matching the `ocr/grpc-batch` (`R34-F50`) template; HTTP/SSE routing and
-//! fail-closed `tera-rrj-auth` guards are mounted centrally in `core/platform/src/lib.rs`.
-//!
-//! Enforces:
-//! - HIPAA / SOC2 / GDPR Zero Data Retention (ZDR) with 0 bytes written to disk for raw payloads.
-//! - Local / VPC / air-gapped vLLM-only endpoint policy (rejects external public cloud endpoints).
-//! - Explicit volatile zeroization of ephemeral payload buffers after processing and on drop.
-//! - `mlock` and `core_dumps_disabled` security posture flags.
-//! - HMAC-SHA256 signed cryptographic wipe proof verified in constant time via `subtle::ConstantTimeEq`.
-//! - Durable WAL metadata repository (audit metadata & wipe proofs only, never raw document bytes).
-
-use hmac::{Hmac, Mac};
+//! The legacy service is metadata-only; plaintext admission and fabricated
+//! compliance/wipe receipts are disabled. A separate Linux worker admits an
+//! authenticated encrypted buffer under OS process controls; it is not OCR.
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::net::IpAddr;
 use std::ptr::write_volatile;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use subtle::ConstantTimeEq;
 use tera_rrj_kernel::{
     AuditChain, CloudEventEnvelope, DagSpec, FeatureStateRecord, KernelError, OtelEvent,
     OtelRingBuffer, TenantResilienceController, WalEntityRepository, WalUsageLedger,
     compile_bounded_dag,
 };
-
-type HmacSha256 = Hmac<Sha256>;
+use zeroize::Zeroize;
 
 pub const FEATURE_ID: &str = "R34-F53";
 pub const ROUTE_SHORT: &str = "/api/v2/tera_rrj/zero-retention-ocr";
@@ -35,8 +23,6 @@ pub const EVENT_TYPE: &str = "com.signet.r34.zero_retention_r08_e2ee_memory_only
 pub const ENTITY_TABLE: &str = "tera_rrj_zero_retention_ocr_f53";
 pub const ALLOWED_VLLM_MODES: &[&str] = &["local", "vpc", "airgapped"];
 pub const ALLOWED_COMPLIANCE_FRAMEWORKS: &[&str] = &["HIPAA", "SOC2", "GDPR"];
-
-const DEFAULT_WIPE_SIGNING_DOMAIN: &str = "tera-rrj-r34-f53-zdr-wipe-proof-v1";
 
 /// Ephemeral memory buffer that explicitly zeroizes its contents via volatile writes on wipe and drop.
 pub struct EphemeralBuffer {
@@ -97,47 +83,31 @@ impl Drop for EphemeralBuffer {
     }
 }
 
-/// Security posture flags required for HIPAA/SOC2/GDPR Zero Data Retention processing.
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+/// Unverified legacy flags. Only all-false is admitted by the metadata route.
+#[derive(Debug, Default, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SecurityPosture {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub mlock_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub core_dumps_disabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub swap_disabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub memory_only_mode: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub zdr_enforced: bool,
 }
 
-impl Default for SecurityPosture {
-    fn default() -> Self {
-        Self {
-            mlock_enabled: true,
-            core_dumps_disabled: true,
-            swap_disabled: true,
-            memory_only_mode: true,
-            zdr_enforced: true,
-        }
-    }
-}
-
-fn default_true() -> bool {
-    true
-}
-
 fn default_compliance() -> Vec<String> {
-    vec!["HIPAA".to_string(), "SOC2".to_string(), "GDPR".to_string()]
+    Vec::new()
 }
 
 fn default_vllm_mode() -> String {
     "local".to_string()
 }
 
-/// HMAC-SHA256 signed cryptographic proof that the ephemeral payload buffer was wiped in memory
-/// with zero raw bytes persisted to disk.
+/// Historical serialization schema only. Legacy proofs were not verified
+/// process evidence and are never issued or exposed by the metadata service.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WipeProof {
     pub session_id: String,
@@ -150,81 +120,7 @@ pub struct WipeProof {
     pub wipe_proof_signature: String,
 }
 
-impl WipeProof {
-    fn canonical_message(
-        session_id: &str,
-        buffer_sha256: &str,
-        buffer_blake3: &str,
-        bytes_processed: usize,
-        bytes_written_to_disk: u64,
-        zeroization_passes: u8,
-        wiped_at_rfc3339: &str,
-    ) -> String {
-        format!(
-            "{FEATURE_ID}|{session_id}|{buffer_sha256}|{buffer_blake3}|{bytes_processed}|{bytes_written_to_disk}|{zeroization_passes}|{wiped_at_rfc3339}"
-        )
-    }
-
-    /// Computes a new signed wipe proof using the provided HMAC-SHA256 secret.
-    #[must_use]
-    pub fn sign(
-        secret: &[u8],
-        session_id: &str,
-        buffer_sha256: String,
-        buffer_blake3: String,
-        bytes_processed: usize,
-        zeroization_passes: u8,
-        wiped_at_rfc3339: String,
-    ) -> Self {
-        let bytes_written_to_disk = 0u64;
-        let canonical = Self::canonical_message(
-            session_id,
-            &buffer_sha256,
-            &buffer_blake3,
-            bytes_processed,
-            bytes_written_to_disk,
-            zeroization_passes,
-            &wiped_at_rfc3339,
-        );
-        let wipe_proof_signature = hmac_sha256_hex(secret, canonical.as_bytes());
-        Self {
-            session_id: session_id.to_string(),
-            buffer_sha256,
-            buffer_blake3,
-            bytes_processed,
-            bytes_written_to_disk,
-            zeroization_passes,
-            wiped_at_rfc3339,
-            wipe_proof_signature,
-        }
-    }
-
-    /// Verifies the cryptographic wipe proof signature in constant time.
-    #[must_use]
-    pub fn verify(&self, secret: &[u8]) -> bool {
-        if self.bytes_written_to_disk != 0 {
-            return false;
-        }
-        let canonical = Self::canonical_message(
-            &self.session_id,
-            &self.buffer_sha256,
-            &self.buffer_blake3,
-            self.bytes_processed,
-            self.bytes_written_to_disk,
-            self.zeroization_passes,
-            &self.wiped_at_rfc3339,
-        );
-        let expected = hmac_sha256_hex(secret, canonical.as_bytes());
-        expected.len() == self.wipe_proof_signature.len()
-            && bool::from(
-                expected
-                    .as_bytes()
-                    .ct_eq(self.wipe_proof_signature.as_bytes()),
-            )
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct ZeroRetentionOcrRequest {
     #[serde(default)]
     pub id: Option<String>,
@@ -232,8 +128,9 @@ pub struct ZeroRetentionOcrRequest {
     pub vllm_endpoint: String,
     #[serde(default = "default_vllm_mode")]
     pub vllm_mode: String,
-    /// Ephemeral raw document payload. Processed strictly in memory and zeroized before return.
-    /// NEVER persisted to WAL or echoed in API responses.
+    /// Deprecated compatibility input. Nonempty plaintext is rejected and
+    /// wiped from this owned String; ingress copies are not protected.
+    #[serde(default, skip_serializing)]
     pub raw_document_payload: String,
     pub e2ee_key_id: String,
     #[serde(default = "default_compliance")]
@@ -257,7 +154,7 @@ pub struct ZeroRetentionOcrUpdateRequest {
     pub compliance_frameworks: Option<Vec<String>>,
 }
 
-/// Durable metadata & cryptographic wipe proof response. Contains zero raw document bytes.
+/// Metadata-only response; no process attestation or OCR result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZeroRetentionOcrResponse {
     pub id: String,
@@ -271,8 +168,8 @@ pub struct ZeroRetentionOcrResponse {
     pub e2ee_key_id: String,
     pub compliance_frameworks: Vec<String>,
     pub security_posture: SecurityPosture,
-    pub bytes_written_to_disk: u64,
-    pub wipe_proof: WipeProof,
+    pub bytes_written_to_disk: Option<u64>,
+    pub wipe_proof: Option<WipeProof>,
     pub ocr_metadata_digest_blake3: String,
     pub degraded_mode: bool,
     pub execution_plan: Vec<String>,
@@ -289,136 +186,62 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Formats a UNIX epoch timestamp in milliseconds as an RFC 3339 UTC string (`YYYY-MM-DDTHH:MM:SSZ`).
-fn format_rfc3339_utc(ts_ms: u64) -> String {
-    let total_secs = (ts_ms / 1000) as i64;
-    let secs_of_day = total_secs.rem_euclid(86_400);
-    let days = total_secs.div_euclid(86_400);
-    let hour = secs_of_day / 3_600;
-    let minute = (secs_of_day % 3_600) / 60;
-    let second = secs_of_day % 60;
-
-    // Howard Hinnant's civil_from_days algorithm (Gregorian calendar).
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
-}
-
 fn blake3_hex(bytes: &[u8]) -> String {
     hex::encode(blake3::hash(bytes).as_bytes())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
-
-fn hmac_sha256_hex(secret: &[u8], data: &[u8]) -> String {
-    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
-    mac.update(data);
-    hex::encode(mac.finalize().into_bytes())
-}
-
-fn default_signing_secret() -> Vec<u8> {
-    if let Ok(env_secret) = std::env::var("TERA_RRJ_SIGNING_SECRET") {
-        let trimmed = env_secret.trim();
-        if trimmed.len() >= 32 {
-            return trimmed.as_bytes().to_vec();
-        }
-    }
-    blake3::hash(DEFAULT_WIPE_SIGNING_DOMAIN.as_bytes())
-        .as_bytes()
-        .to_vec()
-}
-
-fn extract_host(url: &str) -> Result<String, KernelError> {
-    let trimmed = url.trim();
-    let rest = if let Some(s) = trimmed.strip_prefix("https://") {
-        s
-    } else if let Some(s) = trimmed.strip_prefix("http://") {
-        s
-    } else {
-        return Err(KernelError::Validation(
-            "vllm_endpoint must use http:// or https://".into(),
-        ));
-    };
-    let authority = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if authority.is_empty() {
-        return Err(KernelError::Validation(
-            "vllm_endpoint is missing host".into(),
-        ));
-    }
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        let host = bracketed.split(']').next().unwrap_or("");
-        if host.is_empty() {
-            return Err(KernelError::Validation(
-                "vllm_endpoint has invalid IPv6 host".into(),
-            ));
-        }
-        return Ok(host.to_string());
-    }
-    let host = authority.split(':').next().unwrap_or("");
-    if host.is_empty() {
-        return Err(KernelError::Validation(
-            "vllm_endpoint is missing host".into(),
-        ));
-    }
-    Ok(host.to_string())
-}
-
-fn is_local_or_vpc_host(host: &str) -> bool {
-    if host == "localhost" {
-        return true;
-    }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => {
-                // Block cloud link-local metadata service (169.254.169.254) SSRF.
-                if v4.is_link_local() {
-                    return false;
-                }
-                v4.is_loopback() || v4.is_private()
-            }
-            IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
-        };
-    }
-    host.ends_with(".local")
-        || host.ends_with(".internal")
-        || host.ends_with(".vpc")
-        || host.ends_with(".private")
-        || host.ends_with(".svc.cluster.local")
-}
-
-/// Validates that the vLLM endpoint strictly targets a local, VPC, or air-gapped host.
-/// Rejects external public cloud endpoints and link-local cloud metadata SSRF targets with 400.
+/// Syntactic metadata validation only; no endpoint is contacted. Accept
+/// numeric loopback/private IPs and reject ambiguous authorities/userinfo.
 pub fn validate_vllm_endpoint(endpoint: &str) -> Result<(), KernelError> {
-    let host = extract_host(endpoint)?;
-    if !is_local_or_vpc_host(&host) {
-        return Err(KernelError::Validation(format!(
-            "external public cloud vllm_endpoint host '{host}' rejected by Zero Data Retention policy; only local/VPC/air-gapped endpoints are permitted"
-        )));
+    let invalid = || {
+        KernelError::Validation("endpoint must be numeric private/loopback HTTP(S) metadata".into())
+    };
+    if endpoint.len() > 512
+        || endpoint
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return Err(invalid());
+    }
+    let rest = endpoint
+        .strip_prefix("https://")
+        .or_else(|| endpoint.strip_prefix("http://"))
+        .ok_or_else(invalid)?;
+    let authority = rest.split(['/', '?', '#']).next().ok_or_else(invalid)?;
+    let (host, port) = if let Some(a) = authority.strip_prefix('[') {
+        let (host, suffix) = a.split_once(']').ok_or_else(invalid)?;
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':').ok_or_else(invalid)?)
+        };
+        (host, port)
+    } else if let Some((host, port)) = authority.split_once(':') {
+        (host, Some(port))
+    } else {
+        (authority, None)
+    };
+    if let Some(port) = port
+        && (port.parse::<u16>().ok().filter(|n| *n > 0).is_none()
+            || !port.bytes().all(|v| v.is_ascii_digit()))
+    {
+        return Err(invalid());
+    }
+    let ip = host.parse::<IpAddr>().map_err(|_| invalid())?;
+    let allowed = match ip {
+        IpAddr::V4(v) => v.is_loopback() || v.is_private(),
+        IpAddr::V6(v) => v.is_loopback() || (v.segments()[0] & 0xfe00) == 0xfc00,
+    };
+    if !allowed {
+        return Err(invalid());
     }
     Ok(())
 }
 
 pub fn validate_compliance_frameworks(frameworks: &[String]) -> Result<(), KernelError> {
-    if frameworks.is_empty() {
+    if frameworks.len() > 3 {
         return Err(KernelError::Validation(
-            "at least one compliance framework (HIPAA, SOC2, GDPR) is required".into(),
+            "too many requested frameworks".into(),
         ));
     }
     for fw in frameworks {
@@ -433,39 +256,37 @@ pub fn validate_compliance_frameworks(frameworks: &[String]) -> Result<(), Kerne
 }
 
 pub fn validate_security_posture(posture: &SecurityPosture) -> Result<(), KernelError> {
-    if !posture.mlock_enabled {
+    if posture != &SecurityPosture::default() {
         return Err(KernelError::Validation(
-            "mlock_enabled must be true for zero-retention memory-only OCR".into(),
-        ));
-    }
-    if !posture.core_dumps_disabled {
-        return Err(KernelError::Validation(
-            "core_dumps_disabled must be true to prevent payload leakage on crash".into(),
-        ));
-    }
-    if !posture.memory_only_mode {
-        return Err(KernelError::Validation(
-            "memory_only_mode must be true for R34-F53".into(),
-        ));
-    }
-    if !posture.zdr_enforced {
-        return Err(KernelError::Validation(
-            "zdr_enforced must be true for R34-F53".into(),
+            "caller flags cannot attest process security; use encrypted worker".into(),
         ));
     }
     Ok(())
 }
 
+fn opaque_meta(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
 pub fn validate_request(req: &ZeroRetentionOcrRequest) -> Result<(), KernelError> {
-    if req.session_label.trim().is_empty() {
+    if !opaque_meta(&req.session_label)
+        || req.id.as_deref().is_some_and(|s| !opaque_meta(s))
+        || req
+            .correlation_id
+            .as_deref()
+            .is_some_and(|s| !opaque_meta(s))
+    {
         return Err(KernelError::Validation("session_label is required".into()));
     }
-    if req.e2ee_key_id.trim().is_empty() {
+    if !opaque_meta(&req.e2ee_key_id) {
         return Err(KernelError::Validation("e2ee_key_id is required".into()));
     }
-    if req.raw_document_payload.is_empty() {
+    if !req.raw_document_payload.is_empty() {
         return Err(KernelError::Validation(
-            "raw_document_payload must not be empty".into(),
+            "plaintext admission disabled; use encrypted worker".into(),
         ));
     }
     if !ALLOWED_VLLM_MODES.contains(&req.vllm_mode.as_str()) {
@@ -482,56 +303,62 @@ pub fn validate_request(req: &ZeroRetentionOcrRequest) -> Result<(), KernelError
 
 pub struct ZeroRetentionOcrService {
     repo: Arc<WalEntityRepository>,
-    ledger: Arc<WalUsageLedger>,
     resilience: Arc<TenantResilienceController>,
     otel: Arc<OtelRingBuffer>,
-    signing_secret: Vec<u8>,
+}
+
+fn mark_unverified(out: &mut ZeroRetentionOcrResponse) {
+    out.status = if out.degraded_mode {
+        "metadata_only_degraded"
+    } else {
+        "metadata_only"
+    }
+    .into();
+    out.security_posture = SecurityPosture::default();
+    out.bytes_written_to_disk = None;
+    if out.wipe_proof.is_some() {
+        out.ocr_metadata_digest_blake3.clear();
+    }
+    out.wipe_proof = None;
+    out.execution_plan = vec!["metadata_only".into()];
 }
 
 impl ZeroRetentionOcrService {
     pub fn new(
         repo: Arc<WalEntityRepository>,
-        ledger: Arc<WalUsageLedger>,
+        _ledger: Arc<WalUsageLedger>,
         resilience: Arc<TenantResilienceController>,
         otel: Arc<OtelRingBuffer>,
     ) -> Self {
         Self {
             repo,
-            ledger,
             resilience,
             otel,
-            signing_secret: default_signing_secret(),
         }
     }
 
-    /// Processes an E2EE OCR payload strictly in memory, explicitly zeroizes the ephemeral buffer,
-    /// signs the wipe proof via HMAC-SHA256, and persists only audit metadata & proof to the WAL.
+    /// Metadata-only admission. Never accept plaintext, sign a proof, or bill
+    /// OCR from this compatibility route.
     pub fn create(
         &self,
         tenant_id: &str,
         idempotency_key: &str,
-        req: ZeroRetentionOcrRequest,
+        mut req: ZeroRetentionOcrRequest,
     ) -> Result<(ZeroRetentionOcrResponse, bool), KernelError> {
+        if !req.raw_document_payload.is_empty() {
+            req.raw_document_payload.zeroize();
+            return Err(KernelError::Validation(
+                "plaintext admission disabled; use encrypted worker".into(),
+            ));
+        }
         let start = Instant::now();
         let ts = now_ms();
         self.resilience.check_rate_limit(tenant_id, ts)?;
         validate_request(&req)?;
-
-        let execution_plan = if let Some(dag) = &req.dag {
-            compile_bounded_dag(dag)?.execution_order
-        } else {
-            vec![
-                "e2ee_mlock_buffer_admit".into(),
-                "local_vpc_vllm_memory_ocr".into(),
-                "volatile_zeroize_and_hmac_wipe_proof".into(),
-            ]
-        };
-
-        // Load raw payload into an explicit zeroizing ephemeral buffer.
-        let mut ephemeral = EphemeralBuffer::from_vec(req.raw_document_payload.into_bytes());
-        let buffer_sha256 = sha256_hex(ephemeral.as_slice());
-        let buffer_blake3 = blake3_hex(ephemeral.as_slice());
-        let bytes_processed = ephemeral.len();
+        if let Some(dag) = &req.dag {
+            compile_bounded_dag(dag)?;
+        }
+        let execution_plan = vec!["metadata_only".into()];
 
         let normalized_frameworks: Vec<String> = req
             .compliance_frameworks
@@ -547,16 +374,9 @@ impl ZeroRetentionOcrService {
             "vllm_mode": req.vllm_mode,
             "e2ee_key_id": req.e2ee_key_id,
             "compliance_frameworks": normalized_frameworks,
-            "security_posture": req.security_posture,
-            "buffer_sha256": buffer_sha256,
-            "buffer_blake3": buffer_blake3,
+            "security_posture": SecurityPosture::default(),
         });
         let request_digest = blake3_hex(&serde_json::to_vec(&fingerprint_input)?);
-
-        // Immediately zeroize the ephemeral payload buffer before any persistence or serialization.
-        ephemeral.wipe_now();
-        assert!(ephemeral.is_wiped());
-        drop(ephemeral);
 
         let id = req
             .id
@@ -567,32 +387,14 @@ impl ZeroRetentionOcrService {
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
         let status = if degraded {
-            "degraded_local_memory_only".to_string()
+            "metadata_only_degraded".to_string()
         } else {
-            "wiped_verified".to_string()
+            "metadata_only".to_string()
         };
 
-        let wipe_proof = WipeProof::sign(
-            &self.signing_secret,
-            &id,
-            buffer_sha256,
-            buffer_blake3.clone(),
-            bytes_processed,
-            1,
-            format_rfc3339_utc(ts),
-        );
-
-        let ocr_metadata_digest_blake3 = blake3_hex(
-            format!(
-                "{}:{}:{}:{}:{}:0",
-                tenant_id, req.session_label, req.vllm_endpoint, req.e2ee_key_id, buffer_blake3
-            )
-            .as_bytes(),
-        );
-
+        let ocr_metadata_digest_blake3 = request_digest.clone();
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, &id, idempotency_key);
-        chain.push("ADMITTED", "MLOCK_BUFFERED", "zdr_memory_only_active");
-        chain.push("MLOCK_BUFFERED", &status, "volatile_zeroization_signed");
+        chain.push("ADMITTED", &status, "metadata_only_no_ocr");
 
         let latency_ms = start.elapsed().as_millis() as u64;
         let response = ZeroRetentionOcrResponse {
@@ -606,9 +408,9 @@ impl ZeroRetentionOcrService {
             vllm_mode: req.vllm_mode,
             e2ee_key_id: req.e2ee_key_id,
             compliance_frameworks: normalized_frameworks,
-            security_posture: req.security_posture,
-            bytes_written_to_disk: 0,
-            wipe_proof,
+            security_posture: SecurityPosture::default(),
+            bytes_written_to_disk: None,
+            wipe_proof: None,
             ocr_metadata_digest_blake3,
             degraded_mode: degraded,
             execution_plan,
@@ -633,11 +435,6 @@ impl ZeroRetentionOcrService {
             updated_at_ms: ts,
         })?;
 
-        if !replayed {
-            self.ledger
-                .record_usage(tenant_id, FEATURE_ID, &record.id, 1)?;
-        }
-
         self.otel.push(OtelEvent {
             feature_id: FEATURE_ID.to_string(),
             tenant_id: tenant_id.to_string(),
@@ -653,6 +450,7 @@ impl ZeroRetentionOcrService {
         out.status = record.status;
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
+        mark_unverified(&mut out);
         Ok((out, replayed))
     }
 
@@ -665,6 +463,7 @@ impl ZeroRetentionOcrService {
         out.status = record.status;
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
+        mark_unverified(&mut out);
         Ok(out)
     }
 
@@ -680,6 +479,7 @@ impl ZeroRetentionOcrService {
                 out.status = rec.status;
                 out.audit_checksum = rec.audit_checksum;
                 out.updated_at_ms = rec.updated_at_ms;
+                mark_unverified(&mut out);
                 Some(out)
             })
             .collect()
@@ -697,7 +497,7 @@ impl ZeroRetentionOcrService {
 
         let mut current = self.get(tenant_id, id)?;
         if let Some(label) = req.session_label {
-            if label.trim().is_empty() {
+            if !opaque_meta(&label) {
                 return Err(KernelError::Validation("session_label is required".into()));
             }
             current.session_label = label;
@@ -718,9 +518,9 @@ impl ZeroRetentionOcrService {
             || self.resilience.is_circuit_open(tenant_id, ts);
         current.degraded_mode = degraded;
         current.status = if degraded {
-            "degraded_local_memory_only".to_string()
+            "metadata_only_degraded".to_string()
         } else {
-            "wiped_verified".to_string()
+            "metadata_only".to_string()
         };
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, id, &current.audit_checksum);
@@ -747,12 +547,6 @@ impl ZeroRetentionOcrService {
         self.resilience.check_rate_limit(tenant_id, ts)?;
         self.repo.soft_delete(tenant_id, id)?;
         Ok(true)
-    }
-
-    /// Verifies a wipe proof's HMAC-SHA256 signature in constant time against this service's secret.
-    #[must_use]
-    pub fn verify_wipe_proof(&self, proof: &WipeProof) -> bool {
-        proof.verify(&self.signing_secret)
     }
 
     #[must_use]
@@ -798,10 +592,10 @@ mod tests {
     fn valid_req(payload: &str) -> ZeroRetentionOcrRequest {
         ZeroRetentionOcrRequest {
             id: None,
-            session_label: "hipaa-patient-intake-001".into(),
+            session_label: payload.into(),
             vllm_endpoint: "http://127.0.0.1:8000/v1/chat/completions".into(),
             vllm_mode: "local".into(),
-            raw_document_payload: payload.into(),
+            raw_document_payload: String::new(),
             e2ee_key_id: "r08-e2ee-key-2026-01".into(),
             compliance_frameworks: vec!["HIPAA".into(), "SOC2".into(), "GDPR".into()],
             security_posture: SecurityPosture::default(),
@@ -811,32 +605,23 @@ mod tests {
     }
 
     #[test]
-    fn zdr_memory_only_signs_wipe_proof_and_writes_zero_raw_bytes_to_disk() {
+    fn metadata_rejects_plaintext_and_never_signs_or_bills() {
         let (_dir, wal_path, svc, ledger, _) = make_service();
-        let secret_ssn = "SENSITIVE-PHI-SSN-999-00-1234-PATIENT-JANE-DOE";
+        let canary = "SYNTHETIC-PLAINTEXT-CANARY";
+        let mut raw = valid_req("metadata-label");
+        raw.raw_document_payload = canary.into();
+        assert!(svc.create("t1", "idem-raw", raw).is_err());
         let (resp, replayed) = svc
-            .create("t1", "idem-zdr-1", valid_req(secret_ssn))
+            .create("t1", "idem-meta", valid_req("metadata-label"))
             .unwrap();
-
         assert!(!replayed);
-        assert_eq!(resp.bytes_written_to_disk, 0);
-        assert_eq!(resp.wipe_proof.bytes_written_to_disk, 0);
-        assert_eq!(resp.wipe_proof.bytes_processed, secret_ssn.len());
-        assert_eq!(resp.wipe_proof.zeroization_passes, 1);
-        assert!(resp.wipe_proof.wiped_at_rfc3339.ends_with('Z'));
-        assert!(svc.verify_wipe_proof(&resp.wipe_proof));
-        assert_eq!(resp.ocr_metadata_digest_blake3.len(), 64);
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
-
-        // Tampered wipe proof must fail constant-time verification.
-        let mut tampered = resp.wipe_proof.clone();
-        tampered.bytes_processed += 1;
-        assert!(!svc.verify_wipe_proof(&tampered));
-
-        // Verify persisted WAL file contains ZERO occurrences of the raw sensitive document payload.
-        let wal_contents = fs::read_to_string(&wal_path).unwrap();
-        assert!(!wal_contents.contains(secret_ssn));
-        assert!(wal_contents.contains(&resp.wipe_proof.wipe_proof_signature));
+        assert_eq!(resp.status, "metadata_only");
+        assert_eq!(resp.bytes_written_to_disk, None);
+        assert!(resp.wipe_proof.is_none());
+        assert_eq!(resp.security_posture, SecurityPosture::default());
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
+        let contents = fs::read_to_string(&wal_path).unwrap();
+        assert!(!contents.contains(canary));
     }
 
     #[test]
@@ -874,18 +659,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_weak_security_posture_flags() {
+    fn rejects_caller_security_attestations() {
         let (_dir, _, svc, _, _) = make_service();
 
         let mut no_mlock = valid_req("phi");
-        no_mlock.security_posture.mlock_enabled = false;
+        no_mlock.security_posture.mlock_enabled = true;
         assert!(matches!(
             svc.create("t1", "i-mlock", no_mlock),
             Err(KernelError::Validation(_))
         ));
 
         let mut dumps_on = valid_req("phi");
-        dumps_on.security_posture.core_dumps_disabled = false;
+        dumps_on.security_posture.core_dumps_disabled = true;
         assert!(matches!(
             svc.create("t1", "i-dump", dumps_on),
             Err(KernelError::Validation(_))
@@ -904,7 +689,7 @@ mod tests {
         assert!(!r1);
         assert!(r2);
         assert_eq!(a.id, b.id);
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
 
         let err = svc
             .create("t1", "idem-dup", valid_req("DIFFERENT-payload"))
@@ -928,7 +713,7 @@ mod tests {
                 ZeroRetentionOcrUpdateRequest {
                     expected_version: 1,
                     session_label: Some("hipaa-updated".into()),
-                    vllm_endpoint: Some("https://vllm.vpc.internal/v1".into()),
+                    vllm_endpoint: Some("https://10.42.0.15:8443/v1".into()),
                     compliance_frameworks: Some(vec!["HIPAA".into()]),
                 },
             )
@@ -958,7 +743,7 @@ mod tests {
         assert!(resilience.is_circuit_open("t-cb", ts));
         let (resp, _) = svc.create("t-cb", "i-cb", valid_req("phi")).unwrap();
         assert!(resp.degraded_mode);
-        assert_eq!(resp.status, "degraded_local_memory_only");
+        assert_eq!(resp.status, "metadata_only_degraded");
 
         resilience.set_tenant_degraded("t-deg", true);
         let (deg, _) = svc.create("t-deg", "i-deg", valid_req("phi")).unwrap();
@@ -1025,16 +810,7 @@ mod tests {
             svc.get("t1", &created.id),
             Err(KernelError::NotFound(_))
         ));
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
         assert!(svc.create("t1", "i-del", valid_req("ephemeral")).is_err());
-    }
-
-    #[test]
-    fn rfc3339_formatter_matches_known_epoch() {
-        assert_eq!(format_rfc3339_utc(0), "1970-01-01T00:00:00Z");
-        assert_eq!(
-            format_rfc3339_utc(1_700_000_000_000),
-            "2023-11-14T22:13:20Z"
-        );
     }
 }
