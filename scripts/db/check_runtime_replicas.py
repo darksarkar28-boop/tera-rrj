@@ -77,7 +77,7 @@ def exercise_isolation(primary, replica, key_a, key_b):
     call(primary, STATE, key_a, 201, job=record, payload={"marker": "a"})
     call(replica, item, key_b, 404)
     call(replica, item, key_b, 404, method="PUT", payload={"version": 1, "payload": {"marker": "wrong"}})
-    call(replica, item, key_b, 404, method="DELETE")
+    call(replica, f"{item}?version=1", key_b, 404, method="DELETE")
     call(replica, item, key_b, 403, tenant="isolated-a")
     assert call(replica, USAGE, key_b, 200) == {"units": 0}
 
@@ -88,7 +88,10 @@ def exercise_isolation(primary, replica, key_a, key_b):
     check_state(replica, key_a, "isolated-a", "a", 1)
     check_state(replica, key_b, "isolated-b", "b2", 2)
 
-    call(primary, item, key_b, 204, method="DELETE")
+    assert call(replica, item, key_b, 400, method="DELETE") == {"code": "INVALID_VERSION"}
+    assert call(replica, f"{item}?version=1", key_b, 409, method="DELETE") == {"code": "VERSION_CONFLICT"}
+    check_state(primary, key_b, "isolated-b", "b2", 2)
+    call(primary, f"{item}?version=2", key_b, 204, method="DELETE")
     for base in (primary, replica):
         call(base, item, key_b, 404)
         check_state(base, key_a, "isolated-a", "a", 1)
