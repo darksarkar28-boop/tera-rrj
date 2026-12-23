@@ -1,10 +1,10 @@
 //! Feature `R34-F63`: R07 Accuracy, Latency & Per-Page Cost Telemetry (`ocr/cost-telemetry`).
 //!
-//! Emits bounded-cardinality per-tier accuracy, latency, and per-page cost telemetry with
-//! strict zero-document-text privacy enforcement, `<=60s` alerting SLA evaluation, and
-//! deterministic content-addressed metric digests.
+//! Legacy caller-supplied metadata planner. Actual local measured telemetry is in observer/.
+//! Metadata threshold candidates are not measured accuracy, billing or alert delivery.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tera_rrj_kernel::{
@@ -35,7 +35,7 @@ pub const ALLOWED_DOC_TYPE_BUCKETS: &[&str] = &[
 pub const ALLOWED_TIER_NAMES: &[&str] = &["fast_pdfium", "onnx_layout", "vlm_cascade"];
 
 fn default_cer_proxy() -> f64 {
-    DEFAULT_CER_PROXY
+    0.0
 }
 
 fn default_confidence_histogram() -> Vec<u32> {
@@ -100,7 +100,9 @@ pub struct CostTelemetryResponse {
     pub error_rate_pct: f64,
     pub raw_document_text_logged: bool,
     pub alert_triggered: bool,
-    pub alert_sla_seconds: u64,
+    pub alert_sla_seconds: Option<u64>,
+    #[serde(default)]
+    pub metrics_measured: bool,
     pub cost_optimizer_tip: String,
     pub metric_digest_sha256: String,
     pub degraded_mode: bool,
@@ -145,23 +147,40 @@ pub fn validate_request(req: &CostTelemetryRequest) -> Result<(String, String), 
     }
     let bucket = req.doc_type_bucket.trim().to_ascii_lowercase();
     if !ALLOWED_DOC_TYPE_BUCKETS.contains(&bucket.as_str()) {
-        return Err(KernelError::Validation(format!(
-            "doc_type_bucket '{}' not allowed (high-cardinality label protection)",
-            req.doc_type_bucket
-        )));
+        return Err(KernelError::Validation(
+            "doc_type_bucket not allowed (high-cardinality label protection)".into(),
+        ));
     }
     let tier = req.tier_name.trim().to_ascii_lowercase();
     if !ALLOWED_TIER_NAMES.contains(&tier.as_str()) {
-        return Err(KernelError::Validation(format!(
-            "unsupported tier_name '{}': expected fast_pdfium, onnx_layout, or vlm_cascade",
-            req.tier_name
-        )));
+        return Err(KernelError::Validation(
+            "unsupported tier_name: expected fast_pdfium, onnx_layout, or vlm_cascade".into(),
+        ));
     }
-    if req.page_count == 0 {
-        return Err(KernelError::Validation("page_count must be > 0".into()));
+    if req.page_count == 0 || req.page_count > 10000 {
+        return Err(KernelError::Validation(
+            "page_count must be between 1 and 10000".into(),
+        ));
     }
     validate_rates(req.cer_proxy, req.error_rate_pct)?;
+    validate_histogram(req.page_count, &req.confidence_histogram)?;
     Ok((bucket, tier))
+}
+
+fn validate_histogram(pages: u32, bins: &[u32]) -> Result<(), KernelError> {
+    if bins.len() != 5 || bins.iter().map(|v| u64::from(*v)).sum::<u64>() > u64::from(pages) * 4096
+    {
+        return Err(KernelError::Validation(
+            "invalid confidence histogram bounds".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn checked_cost(pages: u32, cost: u64) -> Result<u64, KernelError> {
+    u64::from(pages)
+        .checked_mul(cost)
+        .ok_or_else(|| KernelError::Validation("cost overflow".into()))
 }
 
 fn compute_optimizer_tip(
@@ -199,15 +218,46 @@ fn compute_metric_digest(
     error_rate_pct: f64,
     confidence_histogram: &[u32],
 ) -> String {
-    let canonical = format!(
-        "{doc_type_bucket}|{tier_name}|{page_count}|{latency_p95_ms}|{cost_micros_per_page}|{total_cost_micros}|{cer_proxy:.6}|{error_rate_pct:.6}|{confidence_histogram:?}"
+    // Serialize the full exact values in a fixed field order, not rounded strings.
+    let canonical = serde_json::to_vec(&(
+        doc_type_bucket,
+        tier_name,
+        page_count,
+        latency_p95_ms,
+        cost_micros_per_page,
+        total_cost_micros,
+        cer_proxy.to_bits(),
+        error_rate_pct.to_bits(),
+        confidence_histogram,
+    ))
+    .expect("fixed finite scalar tuple serializes");
+    hex::encode(Sha256::digest(canonical))
+}
+
+fn unverified_projection(resp: &mut CostTelemetryResponse) {
+    resp.status = "unverified_metadata_only".into();
+    resp.metrics_measured = false;
+    resp.alert_sla_seconds = None;
+    resp.execution_plan = vec!["unverified_metadata_only".into()];
+    if !resp.cost_optimizer_tip.starts_with("unverified: ") {
+        resp.cost_optimizer_tip = format!("unverified: {}", resp.cost_optimizer_tip);
+    }
+    resp.metric_digest_sha256 = compute_metric_digest(
+        &resp.doc_type_bucket,
+        &resp.tier_name,
+        resp.page_count,
+        resp.latency_p95_ms,
+        resp.cost_micros_per_page,
+        resp.total_cost_micros,
+        resp.cer_proxy,
+        resp.error_rate_pct,
+        &resp.confidence_histogram,
     );
-    blake3_hex(canonical.as_bytes())
 }
 
 pub struct CostTelemetryService {
     repo: Arc<WalEntityRepository>,
-    ledger: Arc<WalUsageLedger>,
+    _ledger: Arc<WalUsageLedger>,
     resilience: Arc<TenantResilienceController>,
     otel: Arc<OtelRingBuffer>,
 }
@@ -215,13 +265,13 @@ pub struct CostTelemetryService {
 impl CostTelemetryService {
     pub fn new(
         repo: Arc<WalEntityRepository>,
-        ledger: Arc<WalUsageLedger>,
+        _ledger: Arc<WalUsageLedger>,
         resilience: Arc<TenantResilienceController>,
         otel: Arc<OtelRingBuffer>,
     ) -> Self {
         Self {
             repo,
-            ledger,
+            _ledger,
             resilience,
             otel,
         }
@@ -238,53 +288,34 @@ impl CostTelemetryService {
         self.resilience.check_rate_limit(tenant_id, ts)?;
         let (doc_type_bucket, tier_name) = validate_request(&req)?;
 
-        let execution_plan = if let Some(dag) = &req.dag {
-            compile_bounded_dag(dag)?.execution_order
-        } else {
-            vec![
-                "privacy_zero_text_guard".into(),
-                "bounded_cardinality_label_check".into(),
-                "cost_accuracy_alert_eval".into(),
-            ]
-        };
-
-        let request_digest = blake3_hex(&serde_json::to_vec(&req).unwrap_or_default());
-        let id = req
-            .id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                format!(
-                    "f63-{}",
-                    &blake3_hex(format!("{tenant_id}:{request_digest}").as_bytes())[..12]
-                )
-            });
+        if let Some(dag) = &req.dag {
+            compile_bounded_dag(dag)?;
+        }
+        let execution_plan = vec!["unverified_metadata_only".into()];
+        let request_digest = blake3_hex(&serde_json::to_vec(&(tenant_id, idempotency_key, &req))?);
+        let id = format!(
+            "f63-{}",
+            blake3_hex(&serde_json::to_vec(&(tenant_id, idempotency_key))?)
+        );
 
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
-        let total_cost_micros = u64::from(req.page_count).saturating_mul(req.cost_micros_per_page);
+        let total_cost_micros = checked_cost(req.page_count, req.cost_micros_per_page)?;
         let alert_triggered = req.error_rate_pct >= ERROR_RATE_ALERT_THRESHOLD_PCT
             || req.cer_proxy >= CER_ALERT_THRESHOLD;
-        let alert_sla_seconds = if alert_triggered {
-            15
-        } else {
-            ALERT_SLA_SECONDS_MAX
-        };
-        let status = if degraded {
-            "degraded_buffered_telemetry".to_string()
-        } else if alert_triggered {
-            "alert_triggered".to_string()
-        } else {
-            "telemetry_recorded".to_string()
-        };
+        let alert_sla_seconds = None;
+        let status = "unverified_metadata_only".to_string();
 
-        let cost_optimizer_tip = compute_optimizer_tip(
-            &doc_type_bucket,
-            &tier_name,
-            req.cer_proxy,
-            req.latency_p95_ms,
-            req.cost_micros_per_page,
-            alert_triggered,
+        let cost_optimizer_tip = format!(
+            "unverified: {}",
+            compute_optimizer_tip(
+                &doc_type_bucket,
+                &tier_name,
+                req.cer_proxy,
+                req.latency_p95_ms,
+                req.cost_micros_per_page,
+                alert_triggered,
+            )
         );
         let metric_digest_sha256 = compute_metric_digest(
             &doc_type_bucket,
@@ -299,7 +330,7 @@ impl CostTelemetryService {
         );
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, &id, idempotency_key);
-        chain.push("PRIVACY_VERIFIED", &status, &tier_name);
+        chain.push("METADATA_ONLY", &status, &tier_name);
         chain.push(
             &status,
             "METRIC_DIGEST_EMITTED",
@@ -325,6 +356,7 @@ impl CostTelemetryService {
             raw_document_text_logged: false,
             alert_triggered,
             alert_sla_seconds,
+            metrics_measured: false,
             cost_optimizer_tip,
             metric_digest_sha256,
             degraded_mode: degraded,
@@ -350,16 +382,11 @@ impl CostTelemetryService {
             updated_at_ms: ts,
         })?;
 
-        if !replayed {
-            self.ledger
-                .record_usage(tenant_id, FEATURE_ID, &record.id, 1)?;
-        }
-
         self.otel.push(OtelEvent {
             feature_id: FEATURE_ID.to_string(),
             tenant_id: tenant_id.to_string(),
-            correlation_id: req.correlation_id.unwrap_or_else(|| record.id.clone()),
-            action: "record_telemetry".to_string(),
+            correlation_id: record.id.clone(),
+            action: "unverified_metadata_only".to_string(),
             latency_ms,
             degraded,
             timestamp_ms: ts,
@@ -367,7 +394,7 @@ impl CostTelemetryService {
 
         let mut out: CostTelemetryResponse = serde_json::from_str(&record.payload_json)?;
         out.version = record.version;
-        out.status = record.status;
+        unverified_projection(&mut out);
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
         Ok((out, replayed))
@@ -379,7 +406,7 @@ impl CostTelemetryService {
         })?;
         let mut out: CostTelemetryResponse = serde_json::from_str(&record.payload_json)?;
         out.version = record.version;
-        out.status = record.status;
+        unverified_projection(&mut out);
         out.audit_checksum = record.audit_checksum;
         out.updated_at_ms = record.updated_at_ms;
         Ok(out)
@@ -394,7 +421,7 @@ impl CostTelemetryService {
                 let mut out: CostTelemetryResponse =
                     serde_json::from_str(&rec.payload_json).ok()?;
                 out.version = rec.version;
-                out.status = rec.status;
+                unverified_projection(&mut out);
                 out.audit_checksum = rec.audit_checksum;
                 out.updated_at_ms = rec.updated_at_ms;
                 Some(out)
@@ -436,16 +463,12 @@ impl CostTelemetryService {
             current.error_rate_pct = err_pct;
         }
         validate_rates(current.cer_proxy, current.error_rate_pct)?;
+        validate_histogram(current.page_count, &current.confidence_histogram)?;
 
-        current.total_cost_micros =
-            u64::from(current.page_count).saturating_mul(current.cost_micros_per_page);
+        current.total_cost_micros = checked_cost(current.page_count, current.cost_micros_per_page)?;
         current.alert_triggered = current.error_rate_pct >= ERROR_RATE_ALERT_THRESHOLD_PCT
             || current.cer_proxy >= CER_ALERT_THRESHOLD;
-        current.alert_sla_seconds = if current.alert_triggered {
-            15
-        } else {
-            ALERT_SLA_SECONDS_MAX
-        };
+        current.alert_sla_seconds = None;
         current.cost_optimizer_tip = compute_optimizer_tip(
             &current.doc_type_bucket,
             &current.tier_name,
@@ -469,13 +492,7 @@ impl CostTelemetryService {
         let degraded = self.resilience.is_tenant_degraded(tenant_id)
             || self.resilience.is_circuit_open(tenant_id, ts);
         current.degraded_mode = degraded;
-        current.status = if degraded {
-            "degraded_buffered_telemetry".to_string()
-        } else if current.alert_triggered {
-            "alert_triggered".to_string()
-        } else {
-            "telemetry_recorded".to_string()
-        };
+        unverified_projection(&mut current);
 
         let mut chain = AuditChain::new(FEATURE_ID, tenant_id, id, &current.audit_checksum);
         chain.push("UPDATED", &current.status, "metrics_recomputed");
@@ -513,7 +530,11 @@ impl CostTelemetryService {
             &resp.id,
             &resp.audit_checksum,
             resp.degraded_mode,
-            serde_json::to_value(resp).unwrap_or_default(),
+            {
+                let mut copy = resp.clone();
+                unverified_projection(&mut copy);
+                serde_json::to_value(copy).unwrap_or_default()
+            },
         )
     }
 }
@@ -565,16 +586,17 @@ mod tests {
         assert_eq!(resp.feature_id, FEATURE_ID);
         assert_eq!(resp.total_cost_micros, 4_500);
         assert!(!resp.alert_triggered);
-        assert!(resp.alert_sla_seconds <= ALERT_SLA_SECONDS_MAX);
+        assert!(resp.alert_sla_seconds.is_none());
+        assert!(!resp.metrics_measured);
         assert_eq!(resp.confidence_histogram.len(), 5);
         assert_eq!(resp.metric_digest_sha256.len(), 64);
-        assert_eq!(resp.status, "telemetry_recorded");
+        assert_eq!(resp.status, "unverified_metadata_only");
         assert!(resp.id.starts_with("f63-"));
 
         let fetched = svc.get("t1", &resp.id).unwrap();
         assert_eq!(fetched.id, resp.id);
         assert_eq!(svc.list("t1").len(), 1);
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
     }
 
     #[test]
@@ -657,6 +679,59 @@ mod tests {
     }
 
     #[test]
+    fn bounded_histogram_checked_cost_and_real_sha256() {
+        let (_dir, svc, _, _) = make_service();
+        let mut req = valid_req();
+        req.confidence_histogram = vec![0; 6];
+        assert!(matches!(
+            svc.create("t1", "hist", req),
+            Err(KernelError::Validation(_))
+        ));
+        let mut req = valid_req();
+        req.confidence_histogram = vec![u32::MAX; 5];
+        assert!(matches!(
+            svc.create("t1", "hist2", req),
+            Err(KernelError::Validation(_))
+        ));
+        let mut req = valid_req();
+        req.cost_micros_per_page = u64::MAX;
+        assert!(matches!(
+            svc.create("t1", "cost", req),
+            Err(KernelError::Validation(_))
+        ));
+        let req = valid_req();
+        let (resp, _) = svc.create("t1", "sha", req).unwrap();
+        let bytes = serde_json::to_vec(&(
+            "invoice",
+            "onnx_layout",
+            10_u32,
+            180_u64,
+            450_u64,
+            4500_u64,
+            DEFAULT_CER_PROXY.to_bits(),
+            0.4_f64.to_bits(),
+            vec![1_u32, 2, 5, 18, 74],
+        ))
+        .unwrap();
+        assert_eq!(
+            resp.metric_digest_sha256,
+            hex::encode(Sha256::digest(bytes))
+        );
+        let different = compute_metric_digest(
+            "invoice",
+            "onnx_layout",
+            10,
+            180,
+            450,
+            4500,
+            DEFAULT_CER_PROXY + 0.00000001,
+            0.4,
+            &[1, 2, 5, 18, 74],
+        );
+        assert_ne!(resp.metric_digest_sha256, different);
+    }
+
+    #[test]
     fn triggers_alert_on_error_rate_or_cer_thresholds() {
         let (_dir, svc, _, _) = make_service();
 
@@ -664,15 +739,18 @@ mod tests {
         high_err.error_rate_pct = 5.0;
         let (r1, _) = svc.create("t1", "i-a1", high_err).unwrap();
         assert!(r1.alert_triggered);
-        assert!(r1.alert_sla_seconds <= 60);
-        assert_eq!(r1.status, "alert_triggered");
-        assert!(r1.cost_optimizer_tip.starts_with("alert_active:"));
+        assert!(r1.alert_sla_seconds.is_none());
+        assert_eq!(r1.status, "unverified_metadata_only");
+        assert!(
+            r1.cost_optimizer_tip
+                .starts_with("unverified: alert_active:")
+        );
 
         let mut high_cer = valid_req();
         high_cer.cer_proxy = 0.10;
         let (r2, _) = svc.create("t1", "i-a2", high_cer).unwrap();
         assert!(r2.alert_triggered);
-        assert!(r2.alert_sla_seconds <= 60);
+        assert!(r2.alert_sla_seconds.is_none());
 
         let mut downgrade = valid_req();
         downgrade.tier_name = "vlm_cascade".into();
@@ -691,7 +769,7 @@ mod tests {
         assert!(!r1);
         assert!(r2);
         assert_eq!(a.id, b.id);
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
 
         let mut mod_req = valid_req();
         mod_req.latency_p95_ms = 220;
@@ -753,7 +831,7 @@ mod tests {
         resilience.set_tenant_degraded("t1", true);
         let (resp, _) = svc.create("t1", "i-deg", valid_req()).unwrap();
         assert!(resp.degraded_mode);
-        assert_eq!(resp.status, "degraded_buffered_telemetry");
+        assert_eq!(resp.status, "unverified_metadata_only");
 
         let mut cyc = valid_req();
         cyc.dag = Some(DagSpec {
@@ -798,6 +876,6 @@ mod tests {
             Err(KernelError::NotFound(_))
         ));
         assert!(svc.list("t1").is_empty());
-        assert_eq!(ledger.tenant_total_units("t1"), 1);
+        assert_eq!(ledger.tenant_total_units("t1"), 0);
     }
 }

@@ -1,0 +1,22 @@
+# Measured document telemetry (R34-F63)
+
+The Linux observer runs an actual bounded document job: Poppler born-digital text extraction and English Tesseract OCR fallback on image-only pages. It measures elapsed page execution time, successful/error outcomes, runtime tier, actual numeric OCR confidence buckets, and checked estimated successful-page cost using operator-provisioned integer micros. CER is explicitly unknown without independent reference labels; word confidence is **not** measured CER. Exact measured nearest-rank P95 and bounded cumulative latency/confidence histograms are exported; the error alert activates at ≥5% cumulative errors only after at least five pages. This is a bounded local prototype, not a production R38 router, pricing ledger or rolling-window alert service.
+
+Requirements Linux with Python 3.11+, Poppler, English Tesseract; local operator/trusted host must provide one private state directory, a random 32-byte key (64 hex chars) in `R34_OBSERVER_KEY`, a stable scope, and consistent pricing per scope. Only a numeric loopback OTLP/HTTP port is accepted, with no redirects/proxies. Configure a separate trusted local R07 collector for each scope or an authenticated forwarding sidecar before any shared or remote deployment. Never allow a client to choose the state directory, key, pricing, scope, or job identity.
+
+```sh
+python3 observer.py --db /operator/private/metrics.db --scope approved-scope \
+  --fast-micros 100 --ocr-micros 250 --port 4318 observe /approved/sample.pdf --job stable-job-id
+python3 observer.py --db /operator/private/metrics.db --scope approved-scope \
+  --fast-micros 100 --ocr-micros 250 --port 4318 flush
+```
+
+Use actual approved estimated pricing instead of sample values. A scope/price/key change requires a new observer stream/database; the old DB is not overwritten. One writer per DB is enforced. Source size ≤16 MiB, 20 pages/job, 4,096 OCR words/page, bounded native subprocess CPU/address space/output/time and sealed anonymous descriptors. No recognized text/source paths, raw job/tenant identifiers, unconstrained labels, caller confidence, or raw subprocess/collector errors are exported or written by the observer. The source file remains operator-controlled; the native parser process limits are not a complete OS sandbox and do not prove zero-retention compliance.
+
+SQLite WAL stores HMAC-scoped opaque job/fingerprint and per-page numeric metrics with atomic outbox insertion. Replay of the same job/source does not add samples or cost; reuse with different input, pricing or scope fails. The 512 job/10,000 sample and 64 outstanding snapshot caps intentionally refuse additional work instead of losing unexported observations. Rotate to a new scope stream according to operator policy after approved retention/backup procedures. No automatic real-data deletion.
+
+OTLP/HTTP JSON uses cumulative counters/histograms with stable stream identity, timestamps, fixed tier dimensions and exact stored payload on retry. Retries honor transient responses and Retry-After; partial-success or permanent rejection is recorded without resending rejected requests. This is at-least-once transport: if a collector ACK is lost, the same cumulative snapshot can be delivered again; downstream must handle duplicate timestamp/stream identity. Samples and estimates are not double counted in the observer. The first alert collector ACK age is measured from the durable threshold crossing, not fabricated and not presented as proof of downstream human alert delivery. A real process/heartbeat to retry pending exports and a real R07/R37 alerting path, scoped authentication/TLS, production R38/ledger pricing and privacy reviews remain required.
+
+The Rust metadata route remains compatible for caller-supplied planning: unverified status, no fabricated delivery SLA, no billing, strict bounded histogram/checked arithmetic, real SHA-256 metadata digest and no caller correlation label. Historical projections are marked unverified; existing WAL contents are not rewritten.
+
+Run `python3 -m unittest -v test_observer`. Hosted CI runs a pinned actual OpenTelemetry Collector, verifies recovery from an unavailable sink, the exact expected count/cost on five synthetic pages (including true OCR and blank-page failure), replay without extra observed samples, actual collector ACK age and privacy canaries. The local test receiver also checks transient retry bytes and partial rejection. Synthetic results are not production SLA/accuracy evidence.
