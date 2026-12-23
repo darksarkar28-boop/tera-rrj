@@ -1,0 +1,29 @@
+[package]
+name = "tera-rrj-smart-cache"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[features]
+live-db = []
+
+[dependencies]
+aes-gcm = "0.10.3"
+hex = "0.4"
+hmac = "0.12"
+sha2 = "0.10"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+r2d2_postgres = "0.18"
+tera-rrj-kernel = { path = "../../core/kernel", features = ["postgres"] }
+zeroize = "1"
+object_store = { version = "=0.12.5", default-features = false, features = ["aws"] }
+futures-util = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+
+[[test]]
+name = "postgres_cache"
+path = "tests/postgres_cache.rs"
+required-features = ["live-db"]
+
+[workspace]

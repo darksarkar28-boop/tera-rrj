@@ -1,0 +1,52 @@
+name: R34-F55 PostgreSQL and S3 cache integration
+on:
+  pull_request:
+    paths:
+      - 'ocr/smart-cache/**'
+      - 'scripts/ci/test_r34_f55_contract.py'
+      - '.github/workflows/r34-f55-postgres-cache.yml'
+permissions:
+  contents: read
+jobs:
+  cache:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: fixture-only
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r scripts/db/requirements.txt
+      - name: Apply disposable foundation schema
+        env:
+          TERA_RRJ_DATABASE_URL: postgresql://postgres:fixture-only@localhost:${{ job.services.postgres.ports['5432'] }}/postgres
+        run: python scripts/db/migrate_postgres.py
+      - name: Install pinned S3 protocol fixture
+        run: python -m pip install "moto[server]==5.1.20"
+      - name: Verify cache crate against PostgreSQL and loopback S3
+        env:
+          TERA_RRJ_F55_TEST_DSN: postgresql://postgres:fixture-only@localhost:${{ job.services.postgres.ports['5432'] }}/postgres
+          AWS_EC2_METADATA_DISABLED: 'true'
+          NO_PROXY: 127.0.0.1,localhost
+        run: |
+          moto_server -H 127.0.0.1 -p 5000 >/tmp/f55-moto.log 2>&1 &
+          moto_pid=$!
+          trap 'kill "$moto_pid" 2>/dev/null || true' EXIT
+          python ocr/smart-cache/tests/start_s3.py
+          cargo fmt --check --manifest-path ocr/smart-cache/Cargo.toml
+          cargo clippy --locked --manifest-path ocr/smart-cache/Cargo.toml --features live-db --all-targets -- -D warnings
+          cargo test --locked --manifest-path ocr/smart-cache/Cargo.toml --features live-db
