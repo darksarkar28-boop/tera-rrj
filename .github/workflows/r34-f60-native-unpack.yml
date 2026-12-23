@@ -26,7 +26,8 @@ jobs:
           python-version: "3.12"
       - name: Install locked native MSG parser
         working-directory: ocr/office-archive-unpacker
-        run: python -m pip install --require-hashes --only-binary=:all: -r requirements-native.txt
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r requirements-native.txt
       - name: Actual native fixtures and rejection tests
         working-directory: ocr/office-archive-unpacker
         run: python -m unittest -v test_native_unpack
