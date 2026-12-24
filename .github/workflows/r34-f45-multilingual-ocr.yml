@@ -1,0 +1,52 @@
+name: R34-F45 Local Multilingual OCR
+on:
+  pull_request:
+    paths:
+      - 'ocr/multilingual-sota/**'
+      - '.github/workflows/r34-f45-multilingual-ocr.yml'
+permissions:
+  contents: read
+jobs:
+  multilingual-fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install local CPU OCR and fixture fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends tesseract-ocr poppler-utils fonts-noto-core fonts-noto-cjk python3-pil libraqm0
+      - name: Provision pinned Apache-2.0 language models
+        run: |
+          models="$RUNNER_TEMP/rrj-f45-models"
+          mkdir -p "$models"
+          manifest="$PWD/ocr/multilingual-sota/tessdata-fast.sha256"
+          cd "$models"
+          while read -r digest filename; do
+            curl --fail --location --retry 3 --max-time 45 "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/65727574dfcd264acbb0c3e07860e4e9e9b22185/$filename" -o "$filename"
+          done < "$manifest"
+          sha256sum --check "$manifest"
+      - name: Decode synthetic multilingual images and independently measure CER
+        run: |
+          RRJ_TESSDATA_DIR="$RUNNER_TEMP/rrj-f45-models" /usr/bin/python3 ocr/multilingual-sota/tests/test_local_recognition.py -v
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install hash-pinned ONNX runtime and provision official Paddle models
+        run: |
+          python -m pip install --target "$RUNNER_TEMP/rrj-f45-onnx-deps" --only-binary=:all: --require-hashes -r ocr/multilingual-sota/requirements-onnx.txt
+          python ocr/multilingual-sota/provision_onnx.py "$RUNNER_TEMP/rrj-f45-onnx"
+      - name: Exercise routed primary and fallback models against labeled images
+        run: |
+          PYTHONPATH="$RUNNER_TEMP/rrj-f45-onnx-deps" RRJ_ONNX_MODELS="$RUNNER_TEMP/rrj-f45-onnx" RRJ_TESSDATA_DIR="$RUNNER_TEMP/rrj-f45-models" python ocr/multilingual-sota/tests/test_onnx_line.py -v
+      - name: Detect real text lines and recognize bounded multilingual pages
+        run: |
+          PYTHONPATH="$RUNNER_TEMP/rrj-f45-onnx-deps" RRJ_ONNX_MODELS="$RUNNER_TEMP/rrj-f45-onnx" RRJ_TESSDATA_DIR="$RUNNER_TEMP/rrj-f45-models" python ocr/multilingual-sota/tests/test_onnx_page.py -v
+      - name: Render and recognize actual scanned PDF ranges
+        run: |
+          PYTHONPATH="$RUNNER_TEMP/rrj-f45-onnx-deps" RRJ_ONNX_MODELS="$RUNNER_TEMP/rrj-f45-onnx" RRJ_TESSDATA_DIR="$RUNNER_TEMP/rrj-f45-models" python ocr/multilingual-sota/tests/test_pdf_recognition.py -v
+      - name: Verify bounded lexicon CTC search and real inference
+        run: |
+          PYTHONPATH="$RUNNER_TEMP/rrj-f45-onnx-deps" RRJ_ONNX_MODELS="$RUNNER_TEMP/rrj-f45-onnx" RRJ_TESSDATA_DIR="$RUNNER_TEMP/rrj-f45-models" python ocr/multilingual-sota/tests/test_ctc_lexicon.py -v
