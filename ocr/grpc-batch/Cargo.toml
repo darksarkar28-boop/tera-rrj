@@ -1,0 +1,43 @@
+[package]
+name = "tera-rrj-grpc-batch"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/darksarkar28-boop/tera-rrj"
+description = "Feature R34-F50: High-Throughput gRPC & Async Batch Queue API (opt-in Tonic and Redis Streams local batch worker)"
+
+[features]
+default = []
+transport = ["dep:tonic", "dep:tonic-prost", "dep:prost", "dep:redis", "dep:tokio", "dep:tokio-stream", "dep:sha2", "dep:subtle", "dep:rustix", "dep:tonic-prost-build", "dep:prost-build", "dep:protoc-bin-vendored"]
+
+[dependencies]
+tonic = { version = "=0.14.11", optional = true }
+tonic-prost = { version = "=0.14.11", optional = true }
+prost = { version = "=0.14.6", optional = true }
+redis = { version = "=1.0.0", default-features = false, features = ["tokio-comp", "streams", "script", "connection-manager"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync"], optional = true }
+tokio-stream = { version = "0.1", features = ["net"], optional = true }
+sha2 = { version = "0.10", optional = true }
+subtle = { version = "2.6", optional = true }
+rustix = { version = "1", features = ["fs"], optional = true }
+url = "=2.5.9"
+blake3 = "1"
+hex = "0.4"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+tera-rrj-kernel = { path = "../../core/kernel" }
+
+[build-dependencies]
+tonic-prost-build = { version = "=0.14.11", optional = true }
+prost-build = { version = "=0.14.6", optional = true }
+protoc-bin-vendored = { version = "3.2", optional = true }
+
+[[bin]]
+name = "batch-server"
+path = "src/bin/batch_server.rs"
+required-features = ["transport"]
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[workspace]

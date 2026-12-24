@@ -1,0 +1,47 @@
+name: R34-F50 gRPC Redis Batch
+on:
+  pull_request:
+    paths:
+      - 'ocr/grpc-batch/**'
+      - '.github/workflows/r34-f50-grpc-batch.yml'
+  push:
+    branches: [feat/r34-f50-grpc-batch]
+    paths:
+      - 'ocr/grpc-batch/**'
+      - '.github/workflows/r34-f50-grpc-batch.yml'
+permissions:
+  contents: read
+jobs:
+  batch-transport:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare CPU and PDF worker tools
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          if ! command -v pdfinfo || ! command -v pdftotext; then
+            sudo apt-get update
+            sudo apt-get install -y poppler-utils
+          fi
+      - name: Start disposable Redis with AOF durability
+        run: |
+          docker run -d --name f50-redis-fixture --memory 256m --cpus 1 -p 127.0.0.1:16379:6379 redis:7.2.12-alpine@sha256:c1a66cfb32f19ec8b25d7c80d5ec3b1e13acba75a56a415d16cfd1f37894b36c redis-server --appendonly yes --appendfsync always --save ""
+          for attempt in $(seq 1 30); do
+            if docker exec f50-redis-fixture redis-cli ping | grep -qx PONG; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+      - name: Check formatting, strict Clippy and actual gRPC Redis integration
+        env:
+          F50_REDIS_PORT: '16379'
+          F50_REDIS_CONTAINER: f50-redis-fixture
+        run: |
+          cargo +1.100.1 fmt --manifest-path ocr/grpc-batch/Cargo.toml -- --check
+          cargo +1.100.1 clippy --locked --manifest-path ocr/grpc-batch/Cargo.toml --features transport --all-targets -- -D warnings
+          cargo +1.100.1 test --locked --manifest-path ocr/grpc-batch/Cargo.toml --features transport -- --nocapture
+      - name: Remove disposable Redis and its data
+        if: always()
+        run: docker rm -f -v f50-redis-fixture || true
