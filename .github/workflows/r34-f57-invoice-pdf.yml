@@ -1,0 +1,41 @@
+name: R34-F57 local invoice PDF
+on:
+  pull_request:
+    paths:
+      - 'ocr/invoice-extractor/**'
+      - 'scripts/ci/test_r34_f57_contract.py'
+      - '.github/workflows/r34-f57-invoice-pdf.yml'
+  push:
+    branches: [feat/r34-f57-invoice-extractor]
+    paths:
+      - 'ocr/invoice-extractor/**'
+      - 'scripts/ci/test_r34_f57_contract.py'
+      - '.github/workflows/r34-f57-invoice-pdf.yml'
+permissions:
+  contents: read
+jobs:
+  invoice-pdf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install local OCR engines
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-eng
+          pdfinfo -v
+          tesseract --version
+      - name: Exact decimal reconciliation
+        working-directory: ocr/invoice-extractor
+        run: |
+          cargo fmt -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets
+          cargo build --locked --bin reconcile-invoice
+      - name: Actual scanned and native PDF verification
+        working-directory: ocr/invoice-extractor
+        run: python3 -m unittest -v test_invoice_pdf
+      - name: Structural contract
+        run: python3 scripts/ci/test_r34_f57_contract.py
