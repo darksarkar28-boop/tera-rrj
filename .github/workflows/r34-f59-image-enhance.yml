@@ -1,0 +1,41 @@
+name: R34-F59 real grayscale enhancement
+on:
+  pull_request:
+    paths:
+      - 'ocr/image-enhancer/**'
+      - 'scripts/ci/test_r34_f59_contract.py'
+      - '.github/workflows/r34-f59-image-enhance.yml'
+  push:
+    branches: [feat/r34-f59-image-enhancer]
+    paths:
+      - 'ocr/image-enhancer/**'
+      - 'scripts/ci/test_r34_f59_contract.py'
+      - '.github/workflows/r34-f59-image-enhance.yml'
+permissions:
+  contents: read
+jobs:
+  grayscale:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install fixture rendering and independent OCR
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng python3-pil fonts-dejavu-core
+      - name: Actual grayscale and geometry regression
+        working-directory: ocr/image-enhancer
+        run: |
+          cargo fmt -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets
+      - name: Release full-page timing and actual CLI
+        working-directory: ocr/image-enhancer
+        run: |
+          cargo test --locked --release release_full_page_timing -- --nocapture
+          cargo build --locked --release --bin enhance-pgm
+          /usr/bin/python3 -m unittest -v test_enhance_pgm
+      - name: Structural contract
+        run: python3 scripts/ci/test_r34_f59_contract.py
