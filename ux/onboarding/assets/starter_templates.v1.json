@@ -1,0 +1,7 @@
+[
+  {"template_id":"invoice_ap","title":"Sample invoice","fields":{"invoice_number":"DEMO-1042","vendor":"Example Stationery","total":"USD 24.00"}},
+  {"template_id":"kyc_onboarding","title":"Sample identity checklist","fields":{"applicant":"Sample Applicant","document":"Example ID","review_status":"Not reviewed"}},
+  {"template_id":"legal_redline","title":"Sample agreement review","fields":{"clause":"Notice period","example_change":"30 days to 45 days"}},
+  {"template_id":"academic_rag","title":"Sample research note","fields":{"topic":"Urban trees","finding":"Street shade reduced surface temperature in the sample."}},
+  {"template_id":"clinical_htr","title":"Synthetic handwriting example","fields":{"case_reference":"DEMO-CASE","transcription":"Sample handwriting, not a patient record."}}
+]
