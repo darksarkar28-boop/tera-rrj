@@ -74,7 +74,7 @@ jobs:
           path: ~/.tesseract-rs
           key: tesseract-rs-ubuntu-latest-host-${{ steps.tesseract-rs.outputs.version }}
       - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: cargo clippy --workspace --all-targets --exclude pdfocr-python --exclude pdfocr-napi
+      - run: cargo clippy --locked --workspace --all-targets --exclude pdfocr-python --exclude pdfocr-napi -- -D warnings
 
   build-and-test:
     strategy:
@@ -164,13 +164,7 @@ jobs:
         run: cargo build --workspace --all-targets --exclude pdfocr-python --exclude pdfocr-napi
       - name: Test workspace
         if: ${{ !matrix.cross-compile }}
-        # LibreOffice can paginate the DOC fixture differently across releases.
-        # The Office smoke test below checks the same fixture's content.
-        run: >-
-          cargo test --workspace --exclude pdfocr-python --exclude pdfocr-napi --
-          --skip test_parse_bytes_office_integration
-          --skip test_parse_office_doc_integration
-          --skip test_batch_session_owns_converted_source_for_its_lifetime
+        run: cargo test --locked --workspace --exclude pdfocr-python --exclude pdfocr-napi
         env:
           SKIP_INTEGRATION_TESTS: ${{ runner.os != 'Linux' && 'yes' || '' }}
 

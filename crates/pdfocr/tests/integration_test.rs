@@ -237,6 +237,24 @@ async fn test_batch_parse_rejects_target_pages() {
     );
 }
 
+// The installed font set and LibreOffice version affect the number of pages.
+// Require the complete conversion and the actual heading in both input modes.
+fn assert_office_document(parsed: &pdfocr::ParseResult) {
+    assert!(parsed.total_pages >= 2);
+    assert_eq!(parsed.pages.len(), parsed.total_pages as usize);
+    assert!(parsed.page_errors.is_empty());
+    for (index, page) in parsed.pages.iter().enumerate() {
+        assert_eq!(page.page_number, index + 1);
+    }
+    let heading = regex::Regex::new(r"Sample\s+Document").unwrap();
+    assert!(
+        parsed
+            .pages
+            .iter()
+            .any(|page| { !page.text_items.is_empty() && heading.is_match(&page.text) })
+    );
+}
+
 #[tokio::test]
 #[serial]
 async fn test_parse_bytes_office_integration() {
@@ -256,7 +274,7 @@ async fn test_parse_bytes_office_integration() {
         .parse_input(input)
         .await
         .expect("Should be able to parse");
-    assert_eq!(parsed.pages.len(), 2);
+    assert_office_document(&parsed);
 }
 
 #[tokio::test]
@@ -290,7 +308,7 @@ async fn test_parse_office_doc_integration() {
         .parse("../../integration_tests_data/sample3.doc")
         .await
         .expect("Should be able to parse");
-    assert_eq!(parsed.pages.len(), 2);
+    assert_office_document(&parsed);
 }
 
 #[tokio::test]

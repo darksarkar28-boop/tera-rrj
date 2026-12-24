@@ -133,7 +133,12 @@ fn style_body(text: &str, style: SpanStyle) -> String {
 /// backslash-escape the body of a code span, which CommonMark renders
 /// literally.
 fn render_span(text: &str, style: SpanStyle) -> String {
-    apply_style(&style_body(text, style), style)
+    let body = style_body(text, style);
+    if style.is_plain() {
+        body
+    } else {
+        apply_style(&body, style)
+    }
 }
 
 /// Wrap `inner` in a markdown inline link to `url`. Uses the angle-bracket

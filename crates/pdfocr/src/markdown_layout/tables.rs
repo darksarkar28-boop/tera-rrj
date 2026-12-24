@@ -1133,12 +1133,11 @@ fn split_span_at_anchors(
 /// cells), so it's computed at the call site and passed in.
 fn finalize_table_run(
     lines: &[ProjectedLine],
-    start_idx: usize,
+    (start_idx, end): (usize, usize),
     floor: usize,
     rows: &[(usize, &ProjectedLine, Vec<TableCell>)],
     track_ranges: &[(f32, f32)],
     column_count: usize,
-    end: usize,
     bold_first_row_eligible: bool,
 ) -> Option<TableRun> {
     // Walk back above the detected body and absorb header lines that align to
@@ -1428,12 +1427,11 @@ fn try_detect_table_inferred(
     let bold_eligible = rows[0].2.iter().all(|c| c.bold && !c.text.is_empty());
     let mut run = finalize_table_run(
         lines,
-        body_start,
+        (body_start, end),
         floor,
         &rows,
         &track_ranges,
         column_count,
-        end,
         bold_eligible,
     )?;
     // Runs that exist *only* because the relaxation fired must clear the extra
@@ -1775,12 +1773,11 @@ fn try_detect_table(lines: &[ProjectedLine], start_idx: usize, floor: usize) -> 
     let bold_eligible = rows[0].2.iter().all(|c| c.bold);
     let mut run = finalize_table_run(
         lines,
-        start_idx,
+        (start_idx, end),
         floor,
         &rows,
         &track_ranges,
         column_count,
-        end,
         bold_eligible,
     )?;
     run.interstitials
@@ -2127,7 +2124,7 @@ pub(crate) fn validated_ruled_table_rects(
                 x1 = x1.max(b.x + b.width);
                 y1 = y1.max(b.y + b.height);
             }
-            (x1 > x0 && y1 > y0).then(|| Rect {
+            (x1 > x0 && y1 > y0).then_some(Rect {
                 x: x0,
                 y: y0,
                 width: x1 - x0,
@@ -4655,7 +4652,7 @@ fn assign_cells(
                     "[ruled]   skip-overhang row={row} x={line_x0:.0}..{line_x1:.0} grid={:.0}..{:.0} text={:?}",
                     xs[0],
                     xs[n_cols],
-                    &line.text.chars().take(60).collect::<String>()
+                    line.text.chars().take(60).collect::<String>()
                 );
             }
             continue;
@@ -4881,8 +4878,7 @@ fn merge_stacked_header(
     cells: Vec<Vec<Cell>>,
     cell_has_text: Vec<Vec<bool>>,
     cell_is_bold: Vec<Vec<bool>>,
-    n_rows: usize,
-    n_cols: usize,
+    (n_rows, n_cols): (usize, usize),
     kept_row_heights: &[f32],
     flattened: bool,
     dbg: bool,
@@ -5029,8 +5025,7 @@ fn passes_density_gate(
     cells: &[Vec<Cell>],
     cell_has_text: &[Vec<bool>],
     cell_is_bold: &[Vec<bool>],
-    n_rows: usize,
-    n_cols: usize,
+    (n_rows, n_cols): (usize, usize),
     flattened: bool,
     spanned: &[Vec<bool>],
     dbg: bool,
@@ -5286,8 +5281,7 @@ fn build_ruled_table(
     h_indices: &[usize],
     v_indices: &[usize],
     lines: &[ProjectedLine],
-    page_width: f32,
-    page_height: f32,
+    (page_width, page_height): (f32, f32),
     pass: RuledPass,
 ) -> Option<(TableRun, Vec<usize>)> {
     let base = build_ruled_table_from(
@@ -5526,8 +5520,7 @@ fn build_ruled_table_from(
         cells,
         cell_has_text,
         cell_is_bold,
-        n_rows,
-        n_cols,
+        (n_rows, n_cols),
         &kept_row_heights,
         flattened_header.is_some(),
         dbg,
@@ -5549,8 +5542,7 @@ fn build_ruled_table_from(
         &cells,
         &cell_has_text,
         &cell_is_bold,
-        n_rows,
-        n_cols,
+        (n_rows, n_cols),
         flattened_header.is_some(),
         &spanned,
         dbg,
@@ -5931,8 +5923,7 @@ fn detect_ruled_tables_impl(
                 &band.h_idx,
                 &band.v_idx,
                 lines,
-                page_width,
-                page_height,
+                (page_width, page_height),
                 pass,
             ) {
                 out.push(run);
@@ -6095,28 +6086,28 @@ fn merge_continuation_rows(rows: &mut Vec<Vec<Cell>>) {
     }
     let mut out: Vec<Vec<Cell>> = Vec::with_capacity(rows.len());
     for row in rows.drain(..) {
-        if let Some(prev) = out.last_mut() {
-            if is_continuation_row(prev, &row) {
-                for (i, cell) in row.iter().enumerate() {
-                    let t = cell.text.trim();
-                    if t.is_empty() {
-                        continue;
-                    }
-                    // `prev[i]` is non-empty for every filled column of `row`;
-                    // that is the subset rule `is_continuation_row` enforces.
-                    prev[i].text.push(' ');
-                    prev[i].text.push_str(t);
-                    // The wrapped line is part of the same logical cell, so it
-                    // grows that cell's box down to cover the continuation.
-                    if let Some(r) = &cell.bbox {
-                        Rect::extend(&mut prev[i].bbox, r);
-                    }
-                    prev[i]
-                        .text_item_indices
-                        .extend_from_slice(&cell.text_item_indices);
+        if let Some(prev) = out.last_mut()
+            && is_continuation_row(prev, &row)
+        {
+            for (i, cell) in row.iter().enumerate() {
+                let t = cell.text.trim();
+                if t.is_empty() {
+                    continue;
                 }
-                continue;
+                // `prev[i]` is non-empty for every filled column of `row`;
+                // that is the subset rule `is_continuation_row` enforces.
+                prev[i].text.push(' ');
+                prev[i].text.push_str(t);
+                // The wrapped line is part of the same logical cell, so it
+                // grows that cell's box down to cover the continuation.
+                if let Some(r) = &cell.bbox {
+                    Rect::extend(&mut prev[i].bbox, r);
+                }
+                prev[i]
+                    .text_item_indices
+                    .extend_from_slice(&cell.text_item_indices);
             }
+            continue;
         }
         out.push(row);
     }

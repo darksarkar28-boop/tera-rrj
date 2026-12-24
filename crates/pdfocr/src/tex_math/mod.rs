@@ -815,11 +815,7 @@ fn trim_unmatched_brackets(all: &[G], sp: &mut Vec<usize>) {
         }
         match all[x].t.as_str() {
             "(" | "[" => stack.push(k),
-            ")" | "]" => {
-                if stack.pop().is_none() {
-                    unmatched[k] = true;
-                }
-            }
+            ")" | "]" => unmatched[k] = stack.pop().is_none(),
             _ => {}
         }
     }

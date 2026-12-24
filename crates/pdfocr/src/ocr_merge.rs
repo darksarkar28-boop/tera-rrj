@@ -2614,13 +2614,10 @@ fn token_is_malformed(tok: &str) -> Option<bool> {
         }
     }
     let accented = |c: char| c.is_alphabetic() && (0xC0..=0x24F).contains(&(c as u32));
-    if cs
-        .windows(2)
-        .any(|w| (accented(w[0]) && other(w[1])) || (other(w[0]) && accented(w[1])))
-    {
-        return Some(true);
-    }
-    Some(false)
+    Some(
+        cs.windows(2)
+            .any(|w| (accented(w[0]) && other(w[1])) || (other(w[0]) && accented(w[1]))),
+    )
 }
 
 /// (judged tokens, malformed tokens) in `text`, control characters read as spaces.
@@ -2854,9 +2851,9 @@ fn is_rule_artifact(text: &str, w: f32, h: f32) -> bool {
     }
     let mut chars = trimmed.chars();
     let (first, rest) = (chars.next(), chars.next());
-    if rest.is_none() {
-        if let Some(c) = first {
-            if matches!(
+    rest.is_none()
+        && first.is_some_and(|c| {
+            matches!(
                 c,
                 '|' | 'I'
                     | 'l'
@@ -2872,14 +2869,10 @@ fn is_rule_artifact(text: &str, w: f32, h: f32) -> bool {
                     | '}'
                     | '/'
                     | '\\'
-            ) && h > 0.0
-                && w < RULE_ARTIFACT_MAX_ASPECT * h
-            {
-                return true;
-            }
-        }
-    }
-    false
+            )
+        })
+        && h > 0.0
+        && w < RULE_ARTIFACT_MAX_ASPECT * h
 }
 
 /// Least share of an OCR line's width that kept native text must cover, on a page whose

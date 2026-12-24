@@ -116,7 +116,8 @@ jobs:
             pdfium-dylib: pdfium.dll
 
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ startsWith(matrix.os, 'macos-') && 45 || 85 }}
+    # A cold Intel Mac release build can exceed 45 minutes during native compilation.
+    timeout-minutes: ${{ matrix.node-arch == 'darwin-arm64' && 45 || 85 }}
     name: Build ${{ matrix.node-arch }}
 
     steps:

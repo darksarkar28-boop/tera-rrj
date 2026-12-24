@@ -157,22 +157,20 @@ mod native {
             f: impl FnOnce(&mut Session) -> Result<R, OcriaError>,
         ) -> Result<R, OcriaError> {
             let t0 = Instant::now();
-            let timed =
-                |session: &mut Session,
-                 f: Box<dyn FnOnce(&mut Session) -> Result<R, OcriaError> + '_>| {
-                    let t1 = Instant::now();
-                    let out = f(session);
-                    let st = &self.stats;
-                    st.calls.fetch_add(1, Ordering::Relaxed);
-                    st.wait_us
-                        .fetch_add((t1 - t0).as_micros() as u64, Ordering::Relaxed);
-                    st.run_us
-                        .fetch_add(t1.elapsed().as_micros() as u64, Ordering::Relaxed);
-                    out
-                };
+            let timed = |session: &mut Session| {
+                let t1 = Instant::now();
+                let out = f(session);
+                let st = &self.stats;
+                st.calls.fetch_add(1, Ordering::Relaxed);
+                st.wait_us
+                    .fetch_add((t1 - t0).as_micros() as u64, Ordering::Relaxed);
+                st.run_us
+                    .fetch_add(t1.elapsed().as_micros() as u64, Ordering::Relaxed);
+                out
+            };
             if alone && let Ok(mut slot) = self.wide.try_lock() {
                 let mut session = slot.take().expect("wide session");
-                let out = timed(&mut session, Box::new(f));
+                let out = timed(&mut session);
                 *slot = Some(session);
                 return out;
             }
@@ -196,7 +194,7 @@ mod native {
                     st = self.freed.wait(st).unwrap();
                 }
             };
-            let out = timed(&mut session, Box::new(f));
+            let out = timed(&mut session);
             self.narrow.lock().unwrap().0.push(session);
             self.freed.notify_one();
             out
@@ -228,8 +226,10 @@ mod native {
             None => builder,
             Some(t) => builder
                 .with_independent_thread_pool()
-                .and_then(|b| b.with_intra_threads(t))
-                .and_then(|b| b.with_intra_op_spinning(false))
+                .map_err(ort::Error::from)?
+                .with_intra_threads(t)
+                .map_err(ort::Error::from)?
+                .with_intra_op_spinning(false)
                 .map_err(ort::Error::from)?,
         };
         Ok(builder.commit_from_file(path)?)

@@ -225,11 +225,7 @@ fn matches_chrome_pattern(text: &str) -> bool {
     }
     // Journal-cite-style: contains a 4-digit year (19xx/20xx) AND a numeric
     // page range (digits[-–]digits) AND short enough to plausibly be chrome.
-    if t.len() <= 120 && has_year(&lower) && has_digit_range(t) {
-        return true;
-    }
-
-    false
+    t.len() <= 120 && has_year(&lower) && has_digit_range(t)
 }
 
 fn has_year(lower: &str) -> bool {
