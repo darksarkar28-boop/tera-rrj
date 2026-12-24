@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Workspace navigation fixture</title>
+<link rel="stylesheet" href="/src/shell/command-palette.css">
+<header><button id="show-palette" type="button" aria-keyshortcuts="Control+K Meta+K" aria-haspopup="dialog">Find a route</button></header>
+<main><h1 tabindex="-1"></h1><p>Synthetic workspace navigation fixture. No live documents or settings.</p></main>
+<dialog class="workspace-palette" aria-labelledby="palette-title">
+  <h2 id="palette-title">Go to workspace route</h2>
+  <label for="route-search">Search routes</label>
+  <input type="search" id="route-search" autocomplete="off" autofocus>
+  <p role="status"></p>
+  <ul aria-label="Available routes"></ul>
+  <form method="dialog"><button type="submit">Cancel</button></form>
+</dialog>
+<script type="module" src="/tests/palette-fixture.mjs"></script>

@@ -1,0 +1,28 @@
+name: tera-rrj R34-F38 workspace palette
+on:
+  pull_request:
+    paths:
+      - 'apps/web/**'
+      - '.github/workflows/tera-rrj-workspace-palette-r34-f38.yml'
+permissions:
+  contents: read
+jobs:
+  chromium:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install playwright==1.57.0
+          python -m playwright install --with-deps chromium --only-shell
+      - name: Exercise keyboard navigation in Chromium
+        run: |
+          python apps/web/tests/serve-palette.py &
+          trap 'kill "$!"' EXIT
+          curl -fSs --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8765/workbench >/dev/null
+          python apps/web/tests/test_palette.py
