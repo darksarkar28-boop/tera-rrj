@@ -1,0 +1,20 @@
+[package]
+name = "tera-rrj-desktop-app"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/darksarkar28-boop/tera-rrj"
+description = "Feature R34-F39: Standalone Desktop Application with encrypted local sync state, keychain allowlist, and IPC guard"
+
+[dependencies]
+blake3 = "1"
+hex = "0.4"
+rusqlite = { version = "=0.37.0", features = ["bundled-sqlcipher"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+tera-rrj-kernel = { path = "../../core/kernel" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[workspace]
