@@ -1,0 +1,20 @@
+[package]
+name = "tera-rrj-sovereign-gpu-appliance"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/darksarkar28-boop/tera-rrj"
+description = "Feature R34-F62: On-Premise / Sovereign Air-Gapped GPU Appliance (Helm/Docker Compose bundle with FIPS 140-3, zero-egress SLA, TensorRT/ONNX/CPU fallback, and local VLM)"
+
+[dependencies]
+blake3 = "1"
+hex = "0.4"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+sha2 = "0.10"
+tera-rrj-kernel = { path = "../../core/kernel" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[workspace]

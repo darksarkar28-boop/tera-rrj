@@ -1,0 +1,90 @@
+name: R34-F62 offline appliance
+on:
+  pull_request:
+    paths:
+      - 'ocr/sovereign-gpu-appliance/**'
+      - 'scripts/ci/test_r34_f62_contract.py'
+      - '.github/workflows/r34-f62-offline-appliance.yml'
+  push:
+    branches: [feat/r34-f62-sovereign-gpu-appliance]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  appliance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Stage immutable CPU dependencies and base image
+        working-directory: ocr/sovereign-gpu-appliance/appliance
+        run: |
+          python -m pip download --only-binary=:all: --require-hashes -r requirements.lock -d "$RUNNER_TEMP/wheelhouse"
+          python -m pip install --no-index --find-links="$RUNNER_TEMP/wheelhouse" --require-hashes -r requirements.lock
+          docker pull --platform linux/amd64 python@sha256:139b4d7d7a59d354cc889099e972f4b3e1652b71ee03209024e74c76660d8ac7
+      - name: Actual PDF and CPU inference tests
+        working-directory: ocr/sovereign-gpu-appliance/appliance
+        run: python -m unittest -v test_appliance
+      - name: Build and import hash-verified image without runtime pulls
+        working-directory: ocr/sovereign-gpu-appliance/appliance
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/offline-bundle"
+          python bundle.py build --wheelhouse "$RUNNER_TEMP/wheelhouse" --out "$bundle"
+          digest=$(sha256sum "$bundle/bundle.json" | cut -d' ' -f1)
+          python bundle.py verify --bundle "$bundle" --expected-manifest-sha256 "$digest"
+          tag=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["tag"])' "$bundle/bundle.json")
+          docker image rm "$tag"
+          if docker image inspect "$tag" >/dev/null 2>&1; then echo "image tag still present"; exit 1; fi
+          python - "$bundle/image.tar" <<'PY'
+          import sys
+          with open(sys.argv[1],"r+b") as f:
+              value=f.read(1); f.seek(0); f.write(bytes([value[0]^1]))
+          PY
+          if python bundle.py load --bundle "$bundle" --expected-manifest-sha256 "$digest"; then
+            echo "tampered archive accepted"; exit 1
+          fi
+          python - "$bundle/image.tar" <<'PY'
+          import sys
+          with open(sys.argv[1],"r+b") as f:
+              value=f.read(1); f.seek(0); f.write(bytes([value[0]^1]))
+          PY
+          python bundle.py load --bundle "$bundle" --expected-manifest-sha256 "$digest"
+          docker compose -f "$bundle/compose.json" config --quiet
+          python fixture.py "$RUNNER_TEMP/fixture.pdf"
+          chmod 644 "$RUNNER_TEMP/fixture.pdf"
+          for page in 1 2 3; do
+            timeout 45 docker compose -f "$bundle/compose.json" run --rm -T --no-deps --pull never \
+              -v "$RUNNER_TEMP/fixture.pdf:/input/document.pdf:ro" document-probe /input/document.pdf \
+              --page "$page" --backend tensorrt > "$RUNNER_TEMP/inference-$page.json"
+          done
+          python - "$RUNNER_TEMP" <<'PY'
+          import json, pathlib, sys
+          root=pathlib.Path(sys.argv[1])
+          for page, expected in [(1,0.0),(2,0.5),(3,1.0)]:
+              result=json.loads((root/f"inference-{page}.json").read_text())
+              assert result["page"]==page and result["page_count"]==3
+              assert abs(result["ink_density"]-expected)<1e-6
+              assert result["effective_backend"]=="cpu_fallback"
+              assert [x["outcome"] for x in result["attempts"]]==["provider_unavailable","provider_unavailable","inference_passed"]
+              net=result["network_isolation"]
+              assert net["interfaces"]==["lo"] and net["external_route_denied"] is True
+              assert net["observed_nonloopback_tx_packets"]==0
+              assert result["fips_validated"] is False and result["ocr_performed"] is False
+              print(f"Reloaded appliance page {page}: density={result['ink_density']} provider=CPU; only loopback, external route denied")
+          PY
+          if timeout 45 docker compose -f "$bundle/compose.json" run --rm -T --no-deps --pull never \
+            -v "$RUNNER_TEMP/fixture.pdf:/input/document.pdf:ro" document-probe /input/document.pdf --require-fips; then
+            echo "unvalidated FIPS accepted"; exit 1
+          fi
+      - name: Rust metadata regression tests
+        run: |
+          cargo fmt --manifest-path ocr/sovereign-gpu-appliance/Cargo.toml -- --check
+          cargo clippy --manifest-path ocr/sovereign-gpu-appliance/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path ocr/sovereign-gpu-appliance/Cargo.toml --locked
+          python scripts/ci/test_r34_f62_contract.py
