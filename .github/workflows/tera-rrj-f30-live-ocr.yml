@@ -1,0 +1,33 @@
+name: tera-rrj F30 live OCR
+
+on:
+  pull_request:
+    paths:
+      - 'ingest/ocr/**'
+      - '.github/workflows/tera-rrj-f30-live-ocr.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  run-live-ocr:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Tesseract and English model
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng
+          /usr/bin/tesseract --version
+          /usr/bin/tesseract --list-langs | grep -Fx eng
+      - name: Read synthetic PNG through the installed OCR engine
+        env:
+          TEST_TESSERACT_BIN: /usr/bin/tesseract
+        run: cargo test --locked --manifest-path ingest/ocr/Cargo.toml --features live-tesseract-test --test tesseract_live
