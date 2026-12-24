@@ -1,0 +1,84 @@
+name: R34-F63 measured telemetry
+on:
+  pull_request:
+    paths:
+      - 'ocr/cost-telemetry/**'
+      - 'scripts/ci/test_r34_f63_contract.py'
+      - '.github/workflows/r34-f63-measured-telemetry.yml'
+  push:
+    branches: [feat/r34-f63-cost-telemetry]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  telemetry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install actual document engines
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-eng
+          docker pull --platform linux/amd64 otel/opentelemetry-collector@sha256:1f521278916286b9e59d77fcdee568f8b6496a2815cb91c59bebb3adea61d2f1
+      - name: Test PDF processing, durable replay and failure handling
+        working-directory: ocr/cost-telemetry/observer
+        run: python3 -m unittest -v test_observer
+      - name: Actual Collector outage recovery and metric receipt
+        working-directory: ocr/cost-telemetry/observer
+        run: |
+          set -euo pipefail
+          export R34_OBSERVER_KEY
+          R34_OBSERVER_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+          python3 fixture.py "$RUNNER_TEMP/synthetic.pdf"
+          args=(--db "$RUNNER_TEMP/observer.db" --scope ci-tenant-synthetic --fast-micros 100 --ocr-micros 250 --port 4318)
+          python3 observer.py "${args[@]}" observe "$RUNNER_TEMP/synthetic.pdf" --job ci-job-private > "$RUNNER_TEMP/offline.json"
+          python3 - "$RUNNER_TEMP/offline.json" <<'PY'
+          import json,sys
+          result=json.load(open(sys.argv[1]))
+          assert result["pages"]==5 and result["errors"]==1 and result["estimated_cost_micros"]==550
+          assert result["pending"]==5 and result["acked"]==0 and result["first_alert_collector_ack_ms"] is None
+          PY
+          docker run -d --name r34-f63-collector -p 127.0.0.1:4318:4318 \
+            -v "$PWD/collector-ci.yaml:/etc/otelcol/config.yaml:ro" \
+            otel/opentelemetry-collector@sha256:1f521278916286b9e59d77fcdee568f8b6496a2815cb91c59bebb3adea61d2f1 \
+            --config=/etc/otelcol/config.yaml
+          trap 'docker rm -f r34-f63-collector >/dev/null 2>&1 || true' EXIT
+          python3 - <<'PY'
+          import socket,time
+          for _ in range(30):
+              try:
+                  with socket.create_connection(("127.0.0.1",4318),timeout=1): break
+              except OSError: time.sleep(1)
+          else: raise RuntimeError("Collector unavailable")
+          PY
+          sleep 2
+          python3 observer.py "${args[@]}" flush > "$RUNNER_TEMP/online.json"
+          python3 observer.py "${args[@]}" observe "$RUNNER_TEMP/synthetic.pdf" --job ci-job-private > "$RUNNER_TEMP/replay.json"
+          docker logs r34-f63-collector > "$RUNNER_TEMP/collector.log" 2>&1
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import json,pathlib,sys
+          root=pathlib.Path(sys.argv[1])
+          online=json.loads((root/"online.json").read_text())
+          replay=json.loads((root/"replay.json").read_text())
+          assert online==replay
+          assert online["pages"]==5 and online["errors"]==1 and online["estimated_cost_micros"]==550
+          assert online["acked"]==5 and online["pending"]==0 and online["rejected"]==0
+          assert 0<=online["first_alert_collector_ack_ms"]<60000 and online["cer_known"] is False
+          logs=(root/"collector.log").read_bytes()
+          for name in [b"r34.document.pages",b"r34.document.page_latency",b"r34.document.ocr_word_confidence",b"r34.document.error_alert",b"r34.document.estimated_cost_micros"]:
+              assert name in logs, name
+          for f in [root/"collector.log",*root.glob("observer.db*")]:
+              data=f.read_bytes()
+              for token in [b"PRIVATE CANARY",b"ci-tenant-synthetic",b"ci-job-private"]:
+                  assert token not in data
+          print(f"Actual collector ACKs: {online['acked']}; pages: {online['pages']}; errors: {online['errors']}; estimated micros: {online['estimated_cost_micros']}; first alert collector ACK: {online['first_alert_collector_ack_ms']:.1f}ms")
+          PY
+      - name: Rust metadata regressions
+        run: |
+          cargo fmt --manifest-path ocr/cost-telemetry/Cargo.toml -- --check
+          cargo clippy --manifest-path ocr/cost-telemetry/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path ocr/cost-telemetry/Cargo.toml --locked
+          python3 scripts/ci/test_r34_f63_contract.py
