@@ -1,0 +1,19 @@
+[package]
+name = "tera-rrj-skill-studio"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/darksarkar28-boop/tera-rrj"
+description = "Feature R34-F64: Fine-Tuning & Custom Extraction Skill Studio (tenant-private LoRA/QLoRA/GRPO adapters with 20% held-out eval gate and F1 lift SLA tracking)"
+
+[dependencies]
+blake3 = "1"
+hex = "0.4"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+tera-rrj-kernel = { path = "../../core/kernel" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[workspace]
