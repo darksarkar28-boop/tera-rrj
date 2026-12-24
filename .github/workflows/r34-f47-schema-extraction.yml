@@ -1,0 +1,42 @@
+name: R34-F47 Structured Extraction
+on:
+  pull_request:
+    paths:
+      - 'ocr/constrained-extract/**'
+      - '.github/workflows/r34-f47-schema-extraction.yml'
+  push:
+    branches: [feat/r34-f47-constrained-extract]
+    paths:
+      - 'ocr/constrained-extract/**'
+      - '.github/workflows/r34-f47-schema-extraction.yml'
+permissions:
+  contents: read
+jobs:
+  schema-extraction:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install hash-pinned validator wheels
+        run: |
+          python -m pip install --target "$RUNNER_TEMP/f47-deps" --only-binary=:all: --require-hashes -r ocr/constrained-extract/requirements-schema.txt
+      - name: Run actual schema extraction and independent labeled fixture evaluation
+        run: |
+          PYTHONPATH="$RUNNER_TEMP/f47-deps" python ocr/constrained-extract/tests/test_schema_extraction.py -v
+      - name: Provision verified local decoder and model
+        run: |
+          mkdir -p "$RUNNER_TEMP/f47-model"
+          cd "$RUNNER_TEMP/f47-model"
+          curl -fLsS --retry 2 --max-time 180 https://github.com/ggml-org/llama.cpp/releases/download/b13608/llama-b13608-bin-ubuntu-x64.tar.gz -o llama.tar.gz
+          echo '91f1e2d449bc003a04ead3b46397f687ee998b3e28fb02378af2edfbcb6ddebd  llama.tar.gz' | sha256sum -c -
+          python -c 'import tarfile; tarfile.open("llama.tar.gz").extractall(filter="data")'
+          curl -fLsS --retry 2 --max-time 180 https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf -o model.gguf
+          echo '74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db  model.gguf' | sha256sum -c -
+      - name: Run actual pinned model with grammar and independent grounding
+        run: |
+          PYTHONPATH="$RUNNER_TEMP/f47-deps" F47_LLAMA_COMPLETION="$RUNNER_TEMP/f47-model/llama-b13608/llama-completion" F47_MODEL="$RUNNER_TEMP/f47-model/model.gguf" python ocr/constrained-extract/tests/test_grammar_extract.py -v
