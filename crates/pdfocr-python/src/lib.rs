@@ -458,6 +458,7 @@ impl PyFormField {
 }
 
 impl PyTextItem {
+    #[cfg(test)]
     fn to_rust(&self) -> pdfocr::types::TextItem {
         pdfocr::types::TextItem {
             text: self.text.clone(),

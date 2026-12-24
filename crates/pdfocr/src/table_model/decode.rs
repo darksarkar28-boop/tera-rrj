@@ -45,7 +45,7 @@ impl Default for DecodeOptions {
     }
 }
 
-fn median(v: &mut Vec<f64>) -> f64 {
+fn median(v: &mut [f64]) -> f64 {
     if v.is_empty() {
         return f64::NAN;
     }
@@ -295,7 +295,7 @@ fn is_caption(text: &str) -> bool {
 }
 
 /// Grow each table up over its header band (see tn_core._head_band).
-fn head_band(units: &[DUnit], l: &Logits, groups: &mut [Vec<usize>], taken: &mut Vec<bool>) {
+fn head_band(units: &[DUnit], l: &Logits, groups: &mut [Vec<usize>], taken: &mut [bool]) {
     let hm = median_h(units, 0..units.len());
     for g in groups.iter_mut() {
         for _ in 0..3 {
@@ -425,7 +425,7 @@ pub fn decode_tables(units: &[DUnit], l: &Logits, opt: &DecodeOptions) -> Vec<Ve
     if groups.len() > 1 {
         let hm = median_h(units, 0..n);
         loop {
-            groups.sort_by(|a, b| b.len().cmp(&a.len()));
+            groups.sort_by_key(|group| std::cmp::Reverse(group.len()));
             let ext: Vec<[f64; 4]> = groups
                 .iter()
                 .map(|g| {
@@ -775,12 +775,8 @@ impl Grid {
         for (i, (b, _)) in pieces.iter().enumerate() {
             let b = *b;
             let (cx, cy) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
-            let Some(r) = (0..nr).find(|&r| ys[r].0 <= cy && cy <= ys[r + 1].0) else {
-                return None;
-            };
-            let Some(c) = (0..nc).find(|&c| xs[c].0 <= cx && cx <= xs[c + 1].0) else {
-                return None;
-            };
+            let r = (0..nr).find(|&r| ys[r].0 <= cy && cy <= ys[r + 1].0)?;
+            let c = (0..nc).find(|&c| xs[c].0 <= cx && cx <= xs[c + 1].0)?;
             let k = root(&mut parent, r * nc + c);
             let (_, c0, _, c1) = span[&k];
             let cut = xs[c0 + 1..=c1]
@@ -1602,7 +1598,6 @@ pub fn decode_grid(units: &[DUnit], idx: &[usize], l: &Logits, opt: &DecodeOptio
         let hh = median_h(units, idx.iter().copied());
         squeeze_cols(&mut placed, &head_rows, &mut n_cols, hh);
     }
-    let mut head_rows = head_rows;
     let mut n_rows = n_rows0;
     if opt.fold_wraps {
         fold_wrapped_rows(&mut placed, &mut head_rows, &mut n_rows);

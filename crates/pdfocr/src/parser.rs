@@ -28,6 +28,13 @@ use pdfium::Library;
 #[cfg(target_arch = "wasm32")]
 pub type OcrPageCallback<'a> = dyn Fn(&ParsedPage) -> Result<(), PdfOcrError> + 'a;
 
+type SelectedBlockPages = (
+    Vec<Page>,
+    Vec<Vec<stages::PositionedBlock>>,
+    Vec<Option<stages::PageComplexityStats>>,
+    bool,
+);
+
 /// Result of parsing a document.
 pub struct ParseResult {
     /// Total number of pages in the source document, before `target_pages` or
@@ -1318,15 +1325,7 @@ impl PdfOcr {
         pages: Vec<Page>,
         page_blocks: Vec<Vec<stages::PositionedBlock>>,
         complexity: Vec<Option<stages::PageComplexityStats>>,
-    ) -> Result<
-        (
-            Vec<Page>,
-            Vec<Vec<stages::PositionedBlock>>,
-            Vec<Option<stages::PageComplexityStats>>,
-            bool,
-        ),
-        PdfOcrError,
-    > {
+    ) -> Result<SelectedBlockPages, PdfOcrError> {
         let mut selected: Vec<((Page, Vec<stages::PositionedBlock>), _)> =
             pages.into_iter().zip(page_blocks).zip(complexity).collect();
         let mut page_filtered = false;
@@ -2036,7 +2035,8 @@ mod tests {
                  would mean it was re-resolved or cleaned up per batch"
             );
         }
-        assert_eq!(pages, 2);
+        assert!(pages >= 2);
+        assert_eq!(pages, session.total_pages() as usize);
 
         drop(session);
         assert!(

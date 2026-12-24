@@ -1,0 +1,18 @@
+# Deploys the opt-in tera-rrj HTTP runtime; the PDF OCR CLI image is unchanged.
+FROM rust:1-bookworm AS builder
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ ./crates/
+COPY core/ ./core/
+RUN --mount=type=secret,id=ca-certificates,target=/etc/ssl/certs/ca-certificates.crt \
+    cargo build --locked --release -p tera-rrj-runtime --features serve -j 2
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY LICENSE /usr/share/doc/tera-rrj/LICENSE
+COPY --from=builder /build/target/release/tera-rrj-runtime /usr/local/bin/tera-rrj-runtime
+USER 10001:10001
+ENV TERA_RRJ_BIND=0.0.0.0:8080
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/tera-rrj-runtime"]

@@ -46,7 +46,7 @@ pub fn search_items(items: &[TextItem], options: &SearchOptions) -> Vec<TextItem
     let mut start = 0;
     while start < items.len() {
         let mut combined = String::new();
-        let mut found = false;
+        let mut next_start = start + 1;
 
         for end in start..items.len() {
             if end > start {
@@ -94,8 +94,7 @@ pub fn search_items(items: &[TextItem], options: &SearchOptions) -> Vec<TextItem
                 });
 
                 // Advance past the match to avoid duplicates
-                start = end + 1;
-                found = true;
+                next_start = end + 1;
                 break;
             }
 
@@ -105,9 +104,7 @@ pub fn search_items(items: &[TextItem], options: &SearchOptions) -> Vec<TextItem
             }
         }
 
-        if !found {
-            start += 1;
-        }
+        start = next_start;
     }
 
     results
@@ -203,6 +200,24 @@ mod tests {
             case_sensitive: false,
         };
         assert_eq!(search_items(&items, &opts).len(), 0);
+    }
+
+    #[test]
+    fn adjacent_matches_advance_past_all_matched_pieces() {
+        let items = [
+            make_item("unrelated", 0.0, 0.0, 48.0),
+            make_item("ab", 60.0, 0.0, 10.0),
+            make_item("cd", 70.0, 0.0, 10.0),
+            make_item("ab", 80.0, 0.0, 10.0),
+            make_item("cd", 90.0, 0.0, 10.0),
+        ];
+        let opts = SearchOptions {
+            phrase: "abcd".into(),
+            case_sensitive: true,
+        };
+        let hits = search_items(&items, &opts);
+        let boxes: Vec<_> = hits.iter().map(|hit| (hit.x, hit.width)).collect();
+        assert_eq!(boxes, [(60.0, 20.0), (80.0, 20.0)]);
     }
 
     #[test]

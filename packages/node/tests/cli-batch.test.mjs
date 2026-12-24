@@ -96,21 +96,23 @@ test("batch-parse allows the same stem in different directories", () => {
   });
 });
 
-test(
-  "batch-parse detects collisions that differ only by case on case-insensitive file systems",
-  { skip: process.platform !== "win32" && process.platform !== "darwin" },
-  () => {
-    withTempDirs((inputDir, outputDir) => {
-      copyFileSync(samplePdf, join(inputDir, "Report.pdf"));
-      copyFileSync(sampleImage, join(inputDir, "report.png"));
+test("batch-parse respects platform case rules for output names", () => {
+  withTempDirs((inputDir, outputDir) => {
+    copyFileSync(samplePdf, join(inputDir, "Report.pdf"));
+    copyFileSync(sampleImage, join(inputDir, "report.png"));
 
-      const result = batchParse(inputDir, outputDir);
-
+    const result = batchParse(inputDir, outputDir);
+    if (process.platform === "win32" || process.platform === "darwin") {
       assert.equal(result.status, 1, result.stderr);
       assert.match(result.stderr, /output path collision/);
-    });
-  }
-);
+      assert.deepEqual(readdirSync(outputDir), []);
+    } else {
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(readdirSync(outputDir).sort(), ["Report.txt", "report.txt"]);
+      assert.match(result.stderr, /batch complete: 2 succeeded, 0 failed/);
+    }
+  });
+});
 
 test("batch-parse skips plain-text files the parser cannot handle", () => {
   withTempDirs((inputDir, outputDir) => {

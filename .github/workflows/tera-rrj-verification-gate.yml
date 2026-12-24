@@ -1,0 +1,205 @@
+name: tera-rrj Verification Gate
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  policy:
+    name: tera-rrj Policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
+
+      - name: Run PR evidence validator unit tests
+        run: node --test scripts/ci/verify-pr-evidence.test.mjs
+
+      - name: Validate PR body and diff (non-draft PRs)
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          printf '%s' "$PR_BODY" > /tmp/pr-body.md
+          git diff "${BASE_SHA}...${HEAD_SHA}" > /tmp/pr.diff
+          node scripts/ci/verify-pr-evidence.mjs --pr-body /tmp/pr-body.md --diff /tmp/pr.diff
+
+  postgres-migrations:
+    name: tera-rrj PostgreSQL migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: migration-tests
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r scripts/db/requirements.txt
+      - name: Exercise migrations against PostgreSQL
+        env:
+          TERA_RRJ_TEST_DATABASE_URL: postgresql://postgres:migration-tests@localhost:${{ job.services.postgres.ports['5432'] }}/postgres
+        run: python -m unittest discover -s scripts/db -p 'test_*.py' -v
+      - name: Apply database schema and verify the Rust stores
+        env:
+          TERA_RRJ_DATABASE_URL: postgresql://postgres:migration-tests@localhost:${{ job.services.postgres.ports['5432'] }}/postgres
+          TERA_RRJ_TEST_DATABASE_URL: postgresql://postgres:migration-tests@localhost:${{ job.services.postgres.ports['5432'] }}/postgres
+        run: |
+          python scripts/db/migrate_postgres.py
+          cargo clippy --locked -p tera-rrj-auth --features postgres --all-targets -- -D warnings
+          cargo test --locked -p tera-rrj-auth --features postgres
+          cargo clippy --locked -p tera-rrj-kernel --features postgres --all-targets -- -D warnings
+          cargo test --locked -p tera-rrj-kernel --features postgres
+          cargo clippy --locked -p tera-rrj-runtime --features serve --all-targets -- -D warnings
+          cargo test --locked -p tera-rrj-runtime --features serve
+
+  runtime-image:
+    name: tera-rrj Runtime container
+    # The pinned Playwright browser bundle supports Ubuntu 24.04.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r scripts/db/requirements.txt
+      - name: Install browser smoke-test tools
+        run: |
+          python -m pip install 'playwright==1.57.0'
+          python -m playwright install --with-deps chromium --only-shell
+      - run: bash scripts/db/test_runtime_image.sh
+
+  technical:
+    name: tera-rrj Technical checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run strict Rust Clippy on core crates
+        run: cargo clippy --locked -p tera-rrj-auth -p tera-rrj-kernel --all-targets -- -D warnings
+
+      - name: Run Rust tests and validate JSON report
+        shell: bash
+        run: |
+          cargo test --locked -p tera-rrj-auth -p tera-rrj-kernel --all-targets 2>&1 | tee /tmp/rust-test.log
+          python3 - << 'EOF'
+          import json, re
+          log = open("/tmp/rust-test.log").read()
+          passed = sum(int(m) for m in re.findall(r'(\d+) passed;', log))
+          failed = sum(int(m) for m in re.findall(r'(\d+) failed;', log))
+          ignored = sum(int(m) for m in re.findall(r'(\d+) ignored;', log))
+          report = {"total": passed + failed + ignored, "passed": passed, "failed": failed, "skipped": ignored}
+          open("/tmp/test-report.json", "w").write(json.dumps(report, indent=2))
+          print("Generated test report:", report)
+          EOF
+          node scripts/ci/verify-pr-evidence.mjs --test-report /tmp/test-report.json
+
+
+      - name: Test stacked feature check runner
+        run: python3 -m unittest discover -s scripts/ci -p test_check_stacked_features.py
+
+      - name: Exercise changed standalone feature crates
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: python3 scripts/ci/check_stacked_features.py "$BASE_SHA" "$HEAD_SHA" --head-ref="$HEAD_REF"
+
+  verification-gate:
+    name: tera-rrj Verification Gate
+    needs: [policy, technical, postgres-migrations, runtime-image]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Require every prerequisite to pass
+        env:
+          POLICY: ${{ needs.policy.result }}
+          TECHNICAL: ${{ needs.technical.result }}
+          POSTGRES: ${{ needs.postgres-migrations.result }}
+          CONTAINER: ${{ needs.runtime-image.result }}
+        run: |
+          printf 'Policy: %s; Technical: %s; PostgreSQL: %s; Container: %s\n' \
+            "$POLICY" "$TECHNICAL" "$POSTGRES" "$CONTAINER"
+          for result in "$POLICY" "$TECHNICAL" "$POSTGRES" "$CONTAINER"; do
+            test "$result" = success || exit 1
+          done

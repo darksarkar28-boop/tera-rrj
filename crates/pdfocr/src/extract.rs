@@ -2332,9 +2332,11 @@ fn extract_page_text_items_pass(
                 let meta = obj_meta.meta_for(&ch, cv.text_object());
                 seg.start(
                     c,
-                    &vp_loose,
-                    &vp_strict,
-                    baseline,
+                    GlyphGeometry {
+                        loose: &vp_loose,
+                        strict: &vp_strict,
+                        baseline,
+                    },
                     &cv,
                     recovered,
                     page_rotation,
@@ -2349,9 +2351,11 @@ fn extract_page_text_items_pass(
                     let meta = obj_meta.meta_for(&ch, cv.text_object());
                     seg.start(
                         c,
-                        &vp_loose,
-                        &vp_strict,
-                        baseline,
+                        GlyphGeometry {
+                            loose: &vp_loose,
+                            strict: &vp_strict,
+                            baseline,
+                        },
                         &cv,
                         recovered,
                         page_rotation,
@@ -2447,9 +2451,11 @@ fn extract_page_text_items_pass(
             let meta = obj_meta.meta_for(&ch, cv.text_object());
             seg.start(
                 c,
-                &vp_loose,
-                &vp_strict,
-                baseline,
+                GlyphGeometry {
+                    loose: &vp_loose,
+                    strict: &vp_strict,
+                    baseline,
+                },
                 &cv,
                 recovered,
                 page_rotation,
@@ -3962,7 +3968,7 @@ fn dedup_same_line(a: &TextItem, b: &TextItem) -> bool {
             let ha = a.height.abs();
             let hb = b.height.abs();
             let smaller = ha.min(hb);
-            if !(smaller > 0.0) {
+            if smaller.is_nan() || smaller <= 0.0 {
                 return true;
             }
             let ca = a.y + a.height / 2.0;
@@ -3973,7 +3979,7 @@ fn dedup_same_line(a: &TextItem, b: &TextItem) -> bool {
             let wa = a.width.abs();
             let wb = b.width.abs();
             let smaller = wa.min(wb);
-            if !(smaller > 0.0) {
+            if smaller.is_nan() || smaller <= 0.0 {
                 return true;
             }
             let ca = a.x + a.width / 2.0;
@@ -3985,6 +3991,13 @@ fn dedup_same_line(a: &TextItem, b: &TextItem) -> bool {
         // Unknown orientation: fail open (preserve old behavior).
         _ => true,
     }
+}
+
+/// Viewport metrics for the first glyph in a text segment.
+struct GlyphGeometry<'a> {
+    loose: &'a RectF,
+    strict: &'a RectF,
+    baseline: Option<f32>,
 }
 
 /// Accumulates characters into a single TextItem segment.
@@ -4224,14 +4237,17 @@ impl SegmentBuilder {
     fn start(
         &mut self,
         c: char,
-        vp_loose: &RectF,
-        vp_strict: &RectF,
-        baseline: Option<f32>,
+        geometry: GlyphGeometry<'_>,
         cv: &CharView<'_, '_>,
         recovered: bool,
         page_rotation: i32,
         meta: &ObjTextMeta,
     ) {
+        let GlyphGeometry {
+            loose: vp_loose,
+            strict: vp_strict,
+            baseline,
+        } = geometry;
         // a run in smaller raised / lowered type keeps its host's band past a space or other
         // break while it stays in that type on that line; full-size type ends it
         let small_inside = |top: f32, bottom: f32| {

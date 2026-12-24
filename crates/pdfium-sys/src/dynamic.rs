@@ -18,8 +18,9 @@ const PDFIUM_LIB_DIR: &str = env!("PDFIUM_LIB_DIR");
 
 macro_rules! load_fn {
     ($lib:expr, $name:literal) => {{
-        let sym = unsafe { $lib.get::<*const ()>($name.as_bytes())? };
-        unsafe { std::mem::transmute(*sym) }
+        // The destination field supplies the function signature. PdfiumBindings
+        // retains the Library for the lifetime of every copied pointer.
+        *unsafe { $lib.get($name.as_bytes())? }
     }};
 }
 
@@ -27,11 +28,7 @@ macro_rules! load_fn {
 /// the symbol is missing. For APIs a trimmed pdfium build may omit — callers
 /// must degrade gracefully rather than assume the function exists.
 macro_rules! load_fn_opt {
-    ($lib:expr, $name:literal) => {{
-        unsafe { $lib.get::<*const ()>($name.as_bytes()) }
-            .ok()
-            .map(|sym| unsafe { std::mem::transmute(*sym) })
-    }};
+    ($lib:expr, $name:literal) => {{ unsafe { $lib.get($name.as_bytes()) }.ok().map(|sym| *sym) }};
 }
 
 /// Holds all pdfium function pointers loaded at runtime.

@@ -79,7 +79,7 @@ fn rotate_page(b: [f64; 4], rot: i32, w0: f64, h0: f64) -> [f64; 4] {
     }
 }
 
-fn median(v: &mut Vec<f64>) -> f64 {
+fn median(v: &mut [f64]) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let n = v.len();
     if n % 2 == 1 {

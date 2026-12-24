@@ -119,9 +119,9 @@ impl OcrImage {
                 grayscale: true,
                 ..
             } => Ok(Cow::Owned(data.iter().flat_map(|v| [*v; 3]).collect())),
-            Self::Pixels { data, .. } => {
-                Ok(Cow::Owned(data.chunks_exact(3).map(rgb_luma).collect()))
-            }
+            Self::Pixels { data, .. } => Ok(Cow::Owned(
+                data.as_chunks::<3>().0.iter().map(rgb_luma).collect(),
+            )),
             Self::Encoded { image, .. } => Ok(Cow::Owned(decoded_pixels(
                 image::load_from_memory(&image.data)?,
                 grayscale,
@@ -156,7 +156,7 @@ impl OcrImage {
     }
 }
 
-fn rgb_luma(rgb: &[u8]) -> u8 {
+fn rgb_luma(rgb: &[u8; 3]) -> u8 {
     // Match PDF rendering's integer Rec. 601 conversion.
     ((77 * u32::from(rgb[0]) + 150 * u32::from(rgb[1]) + 29 * u32::from(rgb[2])) >> 8) as u8
 }
@@ -210,6 +210,18 @@ mod base64_bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grayscale_conversion_keeps_rgb_pixel_and_row_boundaries() {
+        let input = OcrImage::Pixels {
+            width: 2,
+            height: 2,
+            grayscale: false,
+            data: vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255],
+        };
+        assert_eq!(input.pixels(true).unwrap().as_ref(), [76, 149, 28, 255]);
+        assert!(matches!(input.pixels(false).unwrap(), Cow::Borrowed(_)));
+    }
 
     #[test]
     fn alpha_images_are_materialized_on_white_before_rgb_or_grayscale_ocr() {

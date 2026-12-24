@@ -1281,8 +1281,7 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
                 continue;
             }
 
-            let parent =
-                unsafe { ffi!(FPDFAnnot_GetLinkedAnnot(annot, b"Parent\0".as_ptr().cast())) };
+            let parent = unsafe { ffi!(FPDFAnnot_GetLinkedAnnot(annot, c"Parent".as_ptr())) };
             let name = first_present([
                 read_form_string(
                     form.handle,

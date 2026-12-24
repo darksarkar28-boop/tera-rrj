@@ -322,6 +322,8 @@ struct InkBits {
     bits: Vec<u64>,
 }
 
+type InkRuns = Vec<Vec<(usize, usize)>>;
+
 impl InkBits {
     fn from_grey(gray: &[u8], w: usize, h: usize) -> Self {
         let words = w.div_ceil(64);
@@ -348,16 +350,16 @@ impl InkBits {
 
     /// Horizontal ink runs per row and vertical ink runs per column, as `(start, end inclusive)`
     /// in scan order, keeping those at least 3% of the page side (15 px floor) long.
-    fn runs(&self) -> (Vec<Vec<(usize, usize)>>, Vec<Vec<(usize, usize)>>) {
+    fn runs(&self) -> (InkRuns, InkRuns) {
         let (w, h, words) = (self.w, self.h, self.words);
         let lh = 15usize.max((w as f32 * 0.03) as usize);
         let lv = 15usize.max((h as f32 * 0.03) as usize);
-        let mut hruns: Vec<Vec<(usize, usize)>> = vec![Vec::new(); h];
-        let mut vruns: Vec<Vec<(usize, usize)>> = vec![Vec::new(); w];
+        let mut hruns: InkRuns = vec![Vec::new(); h];
+        let mut vruns: InkRuns = vec![Vec::new(); w];
         // where each column's current vertical run began (valid while its bit was set last row)
         let mut open = vec![0usize; w];
         let zero = vec![0u64; words];
-        for y in 0..h {
+        for (y, row_runs) in hruns.iter_mut().enumerate() {
             let cur = self.row(y);
             let prev = if y == 0 { &zero[..] } else { self.row(y - 1) };
             // vertical runs start or end where a column's ink differs from the row above
@@ -378,7 +380,7 @@ impl InkBits {
             while x < w {
                 let end = next_bit(cur, x, w, false);
                 if end - x >= lh {
-                    hruns[y].push((x, end - 1));
+                    row_runs.push((x, end - 1));
                 }
                 x = next_bit(cur, end, w, true);
             }
@@ -417,10 +419,7 @@ fn next_bit(row: &[u64], from: usize, w: usize, set: bool) -> usize {
 
 /// Ruling lines from ink runs: each 8-connected component of runs on adjacent rows (columns) is
 /// one rule, unless it is thicker than 2.5 pt.
-fn rules_from_runs(
-    (hruns, vruns): (Vec<Vec<(usize, usize)>>, Vec<Vec<(usize, usize)>>),
-    scale: f32,
-) -> Rules {
+fn rules_from_runs((hruns, vruns): (InkRuns, InkRuns), scale: f32) -> Rules {
     let thick_max_pt = 2.5f32;
     let mut out = Rules::default();
     for (axis, runs) in [(0, hruns), (1, vruns)] {
@@ -459,9 +458,8 @@ fn rules_from_runs(
         }
         // component extents, in root order (deterministic)
         let mut comp: Vec<Option<(usize, usize, usize, usize)>> = vec![None; ids.len()];
-        for k in 0..ids.len() {
+        for (k, &(line, s, e)) in ids.iter().enumerate() {
             let r = root(&mut parent, k);
-            let (line, s, e) = ids[k];
             let c = comp[r].get_or_insert((usize::MAX, 0, usize::MAX, 0));
             c.0 = c.0.min(line);
             c.1 = c.1.max(line);
@@ -741,7 +739,7 @@ mod raster_identity {
                     *d = g < DARK;
                 }
             } else if bpp == 4 {
-                for (d, p) in dst.iter_mut().zip(src.chunks_exact(4)) {
+                for (d, p) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
                     *d = ink(p[0] as u32, p[1] as u32, p[2] as u32);
                 }
             } else {
@@ -802,8 +800,8 @@ mod raster_identity {
         let lh = 15usize.max((w as f32 * min_frac) as usize);
         let lv = 15usize.max((h as f32 * min_frac) as usize);
         // horizontal runs per row, vertical runs per column: (start, end inclusive)
-        let mut hruns: Vec<Vec<(usize, usize)>> = vec![Vec::new(); h];
-        let mut vruns: Vec<Vec<(usize, usize)>> = vec![Vec::new(); w];
+        let mut hruns: InkRuns = vec![Vec::new(); h];
+        let mut vruns: InkRuns = vec![Vec::new(); w];
         const NONE: usize = usize::MAX;
         let mut open = vec![NONE; w];
         for y in 0..h {
@@ -879,9 +877,8 @@ mod raster_identity {
             }
             // component extents, in root order (deterministic)
             let mut comp: Vec<Option<(usize, usize, usize, usize)>> = vec![None; ids.len()];
-            for k in 0..ids.len() {
+            for (k, &(line, s, e)) in ids.iter().enumerate() {
                 let r = root(&mut parent, k);
-                let (line, s, e) = ids[k];
                 let c = comp[r].get_or_insert((usize::MAX, 0, usize::MAX, 0));
                 c.0 = c.0.min(line);
                 c.1 = c.1.max(line);

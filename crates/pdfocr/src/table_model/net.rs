@@ -428,11 +428,10 @@ impl Logits {
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     // eight independent accumulators over fixed-size chunks: LLVM turns this into SIMD
     // multiply-adds (NEON / SSE); the summation order differs from PyTorch's only in rounding
-    let ca = a.chunks_exact(8);
-    let cb = b.chunks_exact(8);
-    let (ra, rb) = (ca.remainder(), cb.remainder());
+    let (ca, ra) = a.as_chunks::<8>();
+    let (cb, rb) = b.as_chunks::<8>();
     let mut acc = [0f32; 8];
-    for (x, y) in ca.zip(cb) {
+    for (x, y) in ca.iter().zip(cb) {
         for k in 0..8 {
             acc[k] += x[k] * y[k];
         }
@@ -442,6 +441,17 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
         s += x * y;
     }
     s
+}
+
+#[cfg(test)]
+#[test]
+fn dot_preserves_every_tail_length_across_vector_boundaries() {
+    let a: Vec<_> = (0..33).map(|i| (i - 15) as f32).collect();
+    let b: Vec<_> = (0..33).map(|i| (i % 5 - 2) as f32).collect();
+    for len in 0..=a.len() {
+        let expected: f32 = a[..len].iter().zip(&b).map(|(x, y)| x * y).sum();
+        assert_eq!(dot(&a[..len], &b[..len]), expected, "length {len}");
+    }
 }
 
 impl TableNet {
@@ -462,8 +472,11 @@ impl TableNet {
                 .get(start..start + n * 4)
                 .ok_or_else(|| format!("tensor {} out of range", m.name))?;
             let v = raw
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
                 .collect();
             t.insert(m.name.clone(), (m.shape.clone(), v));
         }

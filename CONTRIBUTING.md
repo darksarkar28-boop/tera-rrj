@@ -261,3 +261,8 @@ For other bugs:
 ## License
 
 By contributing, you agree that your contributions will be licensed under the Apache 2.0 License.
+
+## Standing Production & Verification Rules (Phase 0)
+- **4-Layer Exact-100% Standard**: Every feature (`R34-F01..R34-F80`) requires real persistent storage + `IF NOT EXISTS` SQL migration, real cryptography (`SHA-256`/`HMAC-SHA256`/`BLAKE3`/`AES-256-GCM`), centralized fail-closed auth (`core/auth`) with zero spoofable identity/role headers, dedicated validated REST routes + exact roadmap slug aliases, mounted interactive CRUD UI, and 100% passing positive & negative tests. See `docs/engineering/verification.md`.
+- **Master Tracker Safety**: NEVER write `Closes #1`, `Fixes #1`, `Closes #2`, or `Fixes #2` on master tracker issues. Always use `Part of #1 (<FEATURE_IDs>)` or `Part of #2 (<FEATURE_IDs>)`.
+- **CI Evidence Gate**: Every PR must pass `.github/workflows/tera-rrj-verification-gate.yml` and `scripts/ci/verify-pr-evidence.mjs`.

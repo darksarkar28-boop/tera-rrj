@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tera-RRJ runtime console</title>
+  <link rel="stylesheet" href="/console/style.css">
+  <script src="/console/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Tera-RRJ runtime console</h1>
+    <p>Read or change a foundation state record using your tenant API key. This console does not run OCR.</p>
+    <noscript>Enable JavaScript to use this console.</noscript>
+    <form id="console" autocomplete="off">
+      <fieldset id="controls" disabled>
+        <legend>Authenticated request</legend>
+        <label>API key <input id="key" type="password" autocomplete="off" spellcheck="false"></label>
+        <div class="fields">
+          <label>Feature <input id="feature" spellcheck="false" maxlength="128" placeholder="R34-F01"></label>
+          <label>Record ID <input id="record" spellcheck="false" maxlength="128"></label>
+          <label>Idempotency key <input id="idem" spellcheck="false" maxlength="128"></label>
+          <label>Expected version <input id="version" inputmode="numeric" spellcheck="false"></label>
+        </div>
+        <label>Payload (JSON) <textarea id="payload" rows="7" spellcheck="false">{}</textarea></label>
+        <div class="actions">
+          <button type="button" data-action="get">Load record</button>
+          <button type="button" data-action="create">Create</button>
+          <button type="button" data-action="update">Update</button>
+          <button type="button" data-action="delete" class="danger">Delete</button>
+          <button type="button" data-action="usage">Check usage</button>
+          <button type="button" id="clear">Clear session</button>
+        </div>
+      </fieldset>
+    </form>
+    <section aria-labelledby="response">
+      <h2 id="response">Response</h2>
+      <p id="status" role="status" aria-live="polite">Starting console…</p>
+      <pre id="result" hidden></pre>
+    </section>
+  </main>
+</body>
+</html>
