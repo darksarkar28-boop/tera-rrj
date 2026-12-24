@@ -1,0 +1,21 @@
+name: tera-rrj R34-F41 local PDF probe
+on:
+  pull_request:
+    paths:
+      - 'ocr/page-router/**'
+      - '.github/workflows/tera-rrj-pdf-probe-r34-f41.yml'
+permissions:
+  contents: read
+jobs:
+  fixtures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils util-linux
+      - name: Route synthetic PDF pages
+        run: python3 ocr/page-router/tools/test_probe_pdf.py -v
