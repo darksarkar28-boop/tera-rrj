@@ -1,0 +1,25 @@
+name: R34-F53 locked encrypted buffer
+on:
+  pull_request:
+    paths:
+      - 'ocr/zero-retention-ocr/**'
+      - '.github/workflows/r34-f53-locked-buffer.yml'
+  push:
+    branches: [feat/r34-f53-zero-retention-ocr]
+    paths:
+      - 'ocr/zero-retention-ocr/**'
+      - '.github/workflows/r34-f53-locked-buffer.yml'
+permissions:
+  contents: read
+jobs:
+  locked-buffer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify real Linux process controls and authenticated buffer
+        run: |
+          ulimit -l
+          cargo test --locked --release --manifest-path ocr/zero-retention-ocr/Cargo.toml --test locked_worker -- --nocapture
